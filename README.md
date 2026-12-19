@@ -13,6 +13,46 @@ também no Ubuntu 24.04 e mais novos.
 | URL de página | Título, descrição, Open Graph, Twitter Cards, JSON-LD, links, tecnologias do site, redirecionamentos, cabeçalhos HTTP, cabeçalhos de segurança, cookies, certificado TLS, DNS, registro do domínio (RDAP/WHOIS) e **todas as imagens da página**, baixadas para ler o EXIF de cada uma |
 | URL de imagem ou vídeo | Baixa o arquivo e analisa como acima, mais os dados HTTP |
 
+## Recuperar os metadados: o original no servidor
+
+Sites reduzem as fotos para publicar, e a redução apaga o EXIF. Mas o
+arquivo enviado costuma continuar no servidor, num endereço que dá para
+deduzir do da miniatura. Para cada imagem, o Inspetor tenta esses
+endereços, baixa o que existir e compara com a miniatura. Numa página do
+g1, por exemplo, nenhuma miniatura tinha EXIF, mas os originais traziam a
+câmera, a data e hora da captura, o nome do fotógrafo e o copyright.
+
+| Onde | Miniatura | Original tentado |
+|---|---|---|
+| Thumbor (Globo/glbimg, UOL…) | `…/540x304/https://servidor/foto.jpg` | `https://servidor/foto.jpg` |
+| WordPress | `foto-1024x768.jpg`, `foto-scaled.jpg` | `foto.jpg` (e `.jpg`/`.png` quando a miniatura é WebP) |
+| WordPress com Jetpack | `i0.wp.com/site/…/foto-300x200.jpg` | `site/…/foto.jpg` |
+| Wikimedia | `/thumb/a/ab/Foto.jpg/800px-Foto.jpg` | `/a/ab/Foto.jpg` |
+| Shopify | `produto_800x.jpg` | `produto.jpg` |
+| Cloudinary | `/image/upload/w_400,c_fill/v12/foto.jpg` | `/image/upload/v12/foto.jpg` |
+| Google (Blogger, googleusercontent) | `/s1600/`, `=w640-h480` | `/s0/`, `=s0` |
+| Twitter/X | `?name=small` | `?name=orig` |
+| Next.js | `/_next/image?url=/img/foto.jpg&w=1080` | `/img/foto.jpg` |
+| Medium | `/v2/resize:fit:1400/foto` | `/v2/foto` |
+| Imgix, Squarespace, Akamai… | `?w=800&h=600&q=75` | sem os parâmetros de tamanho |
+
+- Na grade, as imagens com original encontrado ganham um selo azul; o
+  alerta e o resumo dizem o que o original tem e a miniatura perdeu, e o
+  botão **Ver original** abre a análise completa dele.
+- Um original menor que a miniatura, ou idêntico a ela, é descartado.
+- Se o servidor recusar o download (401, 403 ou 429), o link do provável
+  original aparece no resumo para abrir no navegador.
+- Desligue em **Preferências › Procurar a versão original das imagens no
+  servidor**, ou com `--sem-originais` no leitor.
+
+Quando não há original no servidor, ainda vale tentar: a busca reversa de
+imagem (Google Lens, TinEye, Bing) às vezes acha a foto no Flickr ou num
+portfólio com o EXIF intacto; a cópia de quem tirou a foto (celular, nuvem,
+arquivo enviado "como documento") mantém tudo; e o `photorec` (pacote
+`testdisk`) recupera do cartão ou do disco originais apagados, com os
+metadados. O "Salvar cópia sem metadados" do próprio app nunca altera o
+original.
+
 ## Alertas
 
 O resumo destaca o que pode expor alguém ou indicar edição:
@@ -27,6 +67,7 @@ O resumo destaca o que pode expor alguém ou indicar edição:
 | 🟡 Autor ou dono | `Artist`, `Creator`, `OwnerName`… |
 | 🟡 Extensão falsa | `.png` que na verdade é JPEG, por exemplo |
 | 🟡 Imagens da página com EXIF | O site publicou fotos sem limpar os dados da câmera |
+| 🟡 Original no servidor | A miniatura não tem metadados, mas o original ainda no servidor tem (🔴 se tiver GPS) |
 | 🔵 Sem EXIF | JPEG/HEIC sem EXIF: limpo por rede social/mensageiro ou captura de tela |
 | 🔵 Miniatura embutida | Pode mostrar a foto antes de um corte |
 | 🔵 Credenciais de conteúdo | C2PA presente |
@@ -121,6 +162,7 @@ No app, **Menu › Preferências** (vale também para o painel da barra):
 |---|---|---|
 | Imagens baixadas para ler os metadados | `24` | Quantas imagens de uma página baixar para ler o EXIF (0 só lista) |
 | Consultar o registro do domínio | ligado | RDAP/WHOIS: titular, registrador, datas, DNS |
+| Procurar a versão original das imagens | ligado | Tenta o original de cada miniatura no servidor (até 60 MB cada) |
 
 Na extensão, pelo app **Extensões** (engrenagem) ou
 `gnome-extensions prefs inspetor-metadados@b1n`:

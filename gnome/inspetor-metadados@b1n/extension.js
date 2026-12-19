@@ -184,9 +184,9 @@ class Indicador extends PanelMenu.Button {
         const caminho = GLib.build_filenamev([GLib.get_user_config_dir(), 'inspetor-metadados', 'config.json']);
         try {
             const [, bytes] = GLib.file_get_contents(caminho);
-            return {imagens: 24, whois: true, ...JSON.parse(new TextDecoder().decode(bytes))};
+            return {imagens: 24, whois: true, originais: true, ...JSON.parse(new TextDecoder().decode(bytes))};
         } catch (e) {
-            return {imagens: 24, whois: true};
+            return {imagens: 24, whois: true, originais: true};
         }
     }
 
@@ -207,6 +207,7 @@ class Indicador extends PanelMenu.Button {
             '--imagens', String(Math.max(0, Math.min(200, Number(cfg.imagens) || 0)))];
         if (!cfg.imagens) argv.push('--sem-exif-imagens');
         if (!cfg.whois) argv.push('--sem-whois');
+        if (cfg.originais === false) argv.push('--sem-originais');
         if (origem) argv.push('--origem', origem);
         let proc;
         try {
@@ -548,7 +549,8 @@ class Indicador extends PanelMenu.Button {
             const lista = this._cabecalhoSecao(`${r.tipo === 'pasta' ? 'ARQUIVOS' : 'IMAGENS'} · ${r.imagens.length}` +
                 (comGps ? ` · ${comGps} COM GPS` : ''));
             // as com GPS ou câmera primeiro
-            const ordem = imagens.slice().sort((a, b) => (b.gps ? 2 : b.temCamera ? 1 : 0) - (a.gps ? 2 : a.temCamera ? 1 : 0));
+            const peso = i => (i.gps ? 4 : 0) + (i.temCamera ? 2 : 0) + (i.original ? 1 : 0);
+            const ordem = imagens.slice().sort((a, b) => peso(b) - peso(a));
             const grade = caixa(true, {style_class: 'inspetor-grade'});
             let fila = null;
             ordem.slice(0, MAX_IMAGENS).forEach((img, n) => {
@@ -558,11 +560,15 @@ class Indicador extends PanelMenu.Button {
                 }
                 const sobre = new St.Widget({layout_manager: new Clutter.BinLayout()});
                 sobre.add_child(fotinho(img.miniatura, 102, 76));
+                const selos = caixa(false, {x_expand: true, y_expand: true,
+                    x_align: Clutter.ActorAlign.END, y_align: Clutter.ActorAlign.START});
+                if (img.original)
+                    selos.add_child(new St.Icon({icon_name: 'zoom-in-symbolic', style_class: 'inspetor-selo inspetor-info'}));
                 if (img.gps || img.temCamera) {
-                    sobre.add_child(new St.Icon({icon_name: img.gps ? 'mark-location-symbolic' : 'camera-photo-symbolic',
-                        style_class: img.gps ? 'inspetor-selo inspetor-vermelho' : 'inspetor-selo inspetor-amarelo',
-                        x_align: Clutter.ActorAlign.END, y_align: Clutter.ActorAlign.START}));
+                    selos.add_child(new St.Icon({icon_name: img.gps ? 'mark-location-symbolic' : 'camera-photo-symbolic',
+                        style_class: img.gps ? 'inspetor-selo inspetor-vermelho' : 'inspetor-selo inspetor-amarelo'}));
                 }
+                sobre.add_child(selos);
                 const b = new St.Button({style_class: 'inspetor-miniatura', child: sobre, can_focus: true,
                     accessible_name: img.titulo || img.url});
                 b.connect('clicked', () => {

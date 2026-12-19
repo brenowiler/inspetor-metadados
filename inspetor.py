@@ -26,7 +26,7 @@ import metadados  # noqa: E402
 
 APP_ID = 'io.github.brenowiler.InspetorMetadados'
 CONFIG = os.path.join(GLib.get_user_config_dir(), 'inspetor-metadados', 'config.json')
-PADRAO = {'imagens': 24, 'whois': True}
+PADRAO = {'imagens': 24, 'whois': True, 'originais': True}
 ICONE_ALERTA = {'vermelho': ('dialog-error-symbolic', 'error'),
                 'amarelo': ('dialog-warning-symbolic', 'warning'),
                 'info': ('dialog-information-symbolic', 'accent')}
@@ -37,6 +37,7 @@ CSS = b"""
 .legenda { font-size: 0.85em; }
 .selo-gps { color: @error_color; }
 .selo-exif { color: @warning_color; }
+.selo-original { color: @accent_color; }
 """
 
 
@@ -362,9 +363,10 @@ class Janela(Adw.ApplicationWindow):
         def trabalho():
             try:
                 if arquivo_de:
-                    r = metadados.analisar_arquivo(alvo, origem_url=arquivo_de)
+                    r = metadados.analisar_arquivo(alvo, origem_url=arquivo_de, originais=bool(cfg['originais']))
                 else:
-                    r = metadados.analisar(alvo, int(cfg['imagens']), int(cfg['imagens']) > 0, bool(cfg['whois']))
+                    r = metadados.analisar(alvo, int(cfg['imagens']), int(cfg['imagens']) > 0, bool(cfg['whois']),
+                                           bool(cfg['originais']))
             except Exception as e:  # o leitor já trata os erros comuns; isto é rede de segurança
                 r = {'ok': False, 'erro': f'{type(e).__name__}: {e}', 'alvo': alvo}
             GLib.idle_add(self._chegou, vez, r)
@@ -457,6 +459,10 @@ class Janela(Adw.ApplicationWindow):
         if r.get('arquivoLocal') and not alvo.startswith('http'):
             botoes.append(self._botao('Abrir', 'document-open-symbolic', lambda: self.abrir_uri(r['arquivoLocal'])))
             botoes.append(self._botao('Mostrar na pasta', 'folder-open-symbolic', lambda: self._mostrar_na_pasta(r['arquivoLocal'])))
+        if r.get('original'):
+            o = r['original']
+            botoes.append(self._botao('Ver original', 'zoom-in-symbolic',
+                                      lambda: self.analisar(o['arquivoLocal'], arquivo_de=o['url']), 'suggested-action'))
         if r.get('gps'):
             g = r['gps']
             botoes.append(self._botao('Ver no mapa', 'mark-location-symbolic',
@@ -567,6 +573,9 @@ class Janela(Adw.ApplicationWindow):
         if img.get('gps'):
             selos.append(Gtk.Image(icon_name='mark-location-symbolic', css_classes=['selo-gps'],
                                    tooltip_text='Tem localização GPS'))
+        if img.get('original'):
+            selos.append(Gtk.Image(icon_name='zoom-in-symbolic', css_classes=['selo-original'],
+                                   tooltip_text='Original encontrado no servidor'))
         if img.get('temCamera'):
             selos.append(Gtk.Image(icon_name='camera-photo-symbolic', css_classes=['selo-exif'],
                                    tooltip_text='Tem dados da câmera'))
@@ -682,13 +691,18 @@ class Janela(Adw.ApplicationWindow):
         sw = Adw.SwitchRow(title='Consultar o registro do domínio (RDAP/WHOIS)', active=cfg['whois'])
         g.add(spin)
         g.add(sw)
+        orig = Adw.SwitchRow(title='Procurar a versão original das imagens no servidor',
+                             subtitle='Sites reduzem as fotos e apagam o EXIF, mas o original costuma continuar lá',
+                             active=cfg['originais'])
+        g.add(orig)
         pag.add(g)
         jan.add(pag)
 
         def salvar(*_):
-            gravar_config({'imagens': int(spin.get_value()), 'whois': sw.get_active()})
+            gravar_config({'imagens': int(spin.get_value()), 'whois': sw.get_active(), 'originais': orig.get_active()})
         spin.connect('notify::value', salvar)
         sw.connect('notify::active', salvar)
+        orig.connect('notify::active', salvar)
         jan.present()
 
     def sobre(self):

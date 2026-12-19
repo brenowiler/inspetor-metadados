@@ -36,9 +36,10 @@ import urllib.parse
 import urllib.request
 
 VERSAO = '1.0.0'
-AGENTE = f'Mozilla/5.0 (X11; Linux x86_64) InspetorMetadados/{VERSAO}'
+AGENTE = f'Mozilla/5.0 (X11; Linux x86_64) InspetorMetadados/{VERSAO} (+https://github.com/brenowiler/inspetor-metadados)'
 LIMITE_HTML = 5 * 1024 * 1024
 LIMITE_IMAGEM = 25 * 1024 * 1024
+LIMITE_ORIGINAL = 60 * 1024 * 1024
 TEMPO_REDE = 20
 CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'inspetor-metadados')
 
@@ -449,7 +450,7 @@ def basico_sem_exiftool(caminho):
             'File:File:MIMEType': mime}
 
 
-def analisar_arquivo(caminho, origem_url=None):
+def analisar_arquivo(caminho, origem_url=None, originais=True):
     caminho = os.path.abspath(caminho)
     if not os.path.isfile(caminho):
         return {'ok': False, 'erro': f'Arquivo não encontrado: {caminho}'}
@@ -482,12 +483,15 @@ def analisar_arquivo(caminho, origem_url=None):
     elif mime in MOSTRAVEIS:
         miniatura = caminho
     nome = origem_url.rsplit('/', 1)[-1].split('?')[0] if origem_url else os.path.basename(caminho)
-    return {
+    r = {
         'ok': True, 'tipo': 'arquivo', 'alvo': origem_url or caminho, 'titulo': urllib.parse.unquote(nome) or caminho,
         'subtitulo': ' · '.join(x for x in (mime, str(t.get('FileSize') or '')) if x),
         'mime': mime, 'arquivoLocal': caminho, 'miniatura': miniatura, 'gps': gps,
         'resumo': resumo, 'alertas': alertas, 'secoes': secoes, 'imagens': [],
     }
+    if origem_url and originais:
+        anexar_original(r, origem_url)
+    return r
 
 
 def resumo_curto(t: Tags, caminho):
@@ -604,8 +608,9 @@ def baixar(url, limite=LIMITE_IMAGEM):
     with open(arquivo, 'wb') as f:
         f.write(r.pop('corpo'))
     r.update(arquivo=arquivo, mime=mime, bytes=os.path.getsize(arquivo))
-    with open(meta, 'w') as f:
-        json.dump(r, f)
+    if r['status'] < 400:
+        with open(meta, 'w') as f:
+            json.dump(r, f)
     return r
 
 
@@ -791,7 +796,7 @@ class LeitorPagina(html.parser.HTMLParser):
 
     def absoluto(self, u):
         u = (u or '').strip()
-        if not u or u.startswith(('javascript:', 'about:', '#')):
+        if not u or u.startswith(('javascript:', 'about:', '#')) or u in ('undefined', 'null', 'none', '/'):
             return ''
         if u.startswith('data:'):
             return 'data:'
@@ -977,7 +982,188 @@ def seguranca(r, https):
     return itens, faltando
 
 
-def inspecionar_imagens(lista, max_exif, baixar_exif=True):
+# ------------------------------------------------------ originais no servidor
+EXT_IMG = r'(?:jpe?g|png|webp|gif|heic|heif|avif|tiff?)'
+PARAMS_TAMANHO = {'w', 'h', 'width', 'height', 'resize', 'fit', 'quality', 'q', 'format', 'fm', 'auto', 'crop',
+                  'dpr', 'size', 'sz', 'fl', 'scale', 'maxwidth', 'maxheight', 'mw', 'mh', 'ixlib', 'cs', 'strip',
+                  'imwidth', 'imheight', 'impolicy', 'tr', 'tx', 'rect', 'thumbnail', 'thumb', 'compress', 'ssl'}
+
+
+def candidatos_original(url):
+    """Endereços prováveis da versão original de uma miniatura, do mais para o menos provável.
+
+    Sites reduzem as fotos (e a redução apaga o EXIF), mas o arquivo enviado costuma
+    continuar no servidor, num endereço que dá para deduzir do da miniatura.
+    """
+    cands = []
+    p = urllib.parse.urlsplit(url)
+    caminho = p.path
+    q = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+
+    def add(u):
+        if u and u.startswith(('http://', 'https://')) and u != url and u not in cands:
+            cands.append(u)
+
+    # Thumbor e afins (glbimg.com da Globo, UOL, Estadão…): o original vai embutido no caminho.
+    m = re.search(r'/(https?)(?::|%3A)(?:/|%2F){1,2}(.+)$', url, re.I)
+    if m:
+        embutido = urllib.parse.unquote(f'{m.group(1)}://{m.group(2)}')
+        add(embutido)
+        for c in candidatos_original(embutido):
+            add(c)
+    # WordPress com Jetpack (i0.wp.com/site/caminho?w=…): o site de origem vem no caminho.
+    if re.match(r'^i\d\.wp\.com$', p.netloc):
+        origem = f'https:/{caminho}'
+        for c in candidatos_original(origem) + [origem]:
+            add(c)
+    # Next.js (/_next/image?url=…), proxies e CDNs com o endereço num parâmetro.
+    tem_url_em_parametro = False
+    for k, v in q:
+        if k.lower() in ('url', 'src', 'image', 'img', 'u', 'source', 'file') and v:
+            alvo = urllib.parse.urljoin(url, urllib.parse.unquote(v) if '%2F' in v.upper() else v)
+            if re.search(rf'\.{EXT_IMG}(\?|$)', urllib.parse.urlsplit(alvo).path, re.I) or alvo.startswith('http'):
+                add(alvo)
+                tem_url_em_parametro = True
+    # Wikimedia: /thumb/a/ab/Arquivo.jpg/800px-Arquivo.jpg -> /a/ab/Arquivo.jpg
+    m = re.match(r'^(.*)/thumb(/[0-9a-f]/[0-9a-f]{2}/[^/]+)/[^/]+$', caminho)
+    if m:
+        add(urllib.parse.urlunsplit((p.scheme, p.netloc, m.group(1) + m.group(2), '', '')))
+    # WordPress: foto-1024x768.jpg, foto-scaled.jpg, foto-1024x768-1.jpg -> foto.jpg
+    m = re.match(rf'^(.*?)(?:-\d{{2,5}}x\d{{2,5}}|-scaled|-e\d{{10,}})+(\.{EXT_IMG})$', caminho, re.I)
+    if m:
+        base = m.group(1) + m.group(2)
+        add(urllib.parse.urlunsplit((p.scheme, p.netloc, base, '', '')))
+        if base.lower().endswith('.webp'):  # plugins que convertem para WebP
+            for ext in ('.jpg', '.jpeg', '.png'):
+                add(urllib.parse.urlunsplit((p.scheme, p.netloc, base[:-5] + ext, '', '')))
+    # Shopify: foto_800x.jpg, foto_grande.jpg, foto_800x600_crop_center@2x.jpg
+    m = re.match(rf'^(.*?)_(?:\d*x\d*|pico|icon|thumb|small|compact|medium|large|grande|master|original)'
+                 rf'(?:_crop_\w+)?(?:@\dx)?(\.{EXT_IMG})$', caminho, re.I)
+    if m and ('shopify' in p.netloc or '/products/' in caminho or '/files/' in caminho):
+        add(urllib.parse.urlunsplit((p.scheme, p.netloc, m.group(1) + m.group(2), p.query, '')))
+    # Cloudinary: /image/upload/w_800,c_fill,q_auto/v123/foto.jpg -> /image/upload/v123/foto.jpg
+    m = re.match(r'^(.*/(?:image|video)/(?:upload|fetch)/)((?:[a-z]{1,3}_[^/]+/)+)(.*)$', caminho)
+    if m:
+        add(urllib.parse.urlunsplit((p.scheme, p.netloc, m.group(1) + m.group(3), '', '')))
+    # Google (Blogger, googleusercontent): =w640-h480-… ou /s1600/ -> s0 (original)
+    if 'googleusercontent.com' in p.netloc or 'blogger' in p.netloc or 'bp.blogspot.com' in p.netloc:
+        if re.search(r'=[swh]\d+[^/]*$', caminho):
+            add(urllib.parse.urlunsplit((p.scheme, p.netloc, re.sub(r'=[swh]\d+[^/]*$', '=s0', caminho), '', '')))
+        if re.search(r'/[swh]\d+(?:-[a-z0-9-]+)?/', caminho):
+            add(urllib.parse.urlunsplit((p.scheme, p.netloc, re.sub(r'/[swh]\d+(?:-[a-z0-9-]+)?/', '/s0/', caminho), '', '')))
+    # Twitter/X: ?name=small -> name=orig
+    if p.netloc == 'pbs.twimg.com':
+        fmt = dict(q).get('format') or (re.search(rf'\.({EXT_IMG})$', caminho) or [None, 'jpg'])[1]
+        base = re.sub(rf'\.{EXT_IMG}$', '', caminho)
+        add(urllib.parse.urlunsplit((p.scheme, p.netloc, base, f'format={fmt}&name=orig', '')))
+    # Medium: /v2/resize:fit:1400/foto -> /v2/foto
+    m = re.match(r'^(/v2)/(?:resize|format)[^/]*(?:/(?:resize|format)[^/]*)*(/.+)$', caminho)
+    if m and 'medium.com' in p.netloc:
+        add(urllib.parse.urlunsplit((p.scheme, p.netloc, m.group(1) + m.group(2), '', '')))
+    # Parâmetros de redimensionamento genéricos (imgix, Squarespace, Akamai…)
+    if q and not tem_url_em_parametro and any(k.lower() in PARAMS_TAMANHO for k, _ in q):
+        resto = [(k, v) for k, v in q if k.lower() not in PARAMS_TAMANHO]
+        add(urllib.parse.urlunsplit((p.scheme, p.netloc, caminho, urllib.parse.urlencode(resto), '')))
+        if resto:
+            add(urllib.parse.urlunsplit((p.scheme, p.netloc, caminho, '', '')))
+    return cands[:4]
+
+
+def _dimensoes(t: Tags):
+    larg = num(t.get('ImageWidth', grupo='File') or t.get('ImageWidth'))
+    alt = num(t.get('ImageHeight', grupo='File') or t.get('ImageHeight'))
+    return (int(larg), int(alt)) if larg and alt else (0, 0)
+
+
+def buscar_originais(imagens):
+    """Para cada imagem já baixada ({'url', 'arquivoLocal'}), procura o original no servidor.
+
+    Grava img['original'] com o resumo e os alertas do original quando ele é
+    um arquivo diferente e maior que a miniatura.
+    """
+    def tentar(img):
+        miniatura_bytes = os.path.getsize(img['arquivoLocal']) if os.path.exists(img['arquivoLocal']) else 0
+        hash_mini = sha256(img['arquivoLocal']) if miniatura_bytes else ''
+        for cand in candidatos_original(img['url']):
+            try:
+                r = baixar(cand, limite=LIMITE_ORIGINAL)
+            except Exception:  # endereço deduzido que não existe: tenta o próximo
+                continue
+            if r['status'] in (401, 403, 429) and 'recusado' not in img:
+                img['recusado'] = {'url': cand, 'status': r['status']}
+            if r['status'] >= 400 or not r.get('mime', '').startswith('image/') or r['bytes'] < 512:
+                continue
+            if sha256(r['arquivo']) == hash_mini:
+                continue  # é o mesmo arquivo
+            return {'url': cand, 'arquivoLocal': r['arquivo'], 'mime': r['mime'], 'bytes': r['bytes'],
+                    'truncado': r.get('truncado', False)}
+        return None
+
+    com_candidatos = [i for i in imagens if i.get('arquivoLocal') and candidatos_original(i['url'])]
+    if not com_candidatos:
+        return imagens
+    with cf.ThreadPoolExecutor(6) as ex:
+        achados = list(ex.map(tentar, com_candidatos))
+    pares = [(img, o) for img, o in zip(com_candidatos, achados) if o]
+    tags_mini = dict(zip((i['arquivoLocal'] for i, _ in pares), exiftool([i['arquivoLocal'] for i, _ in pares])))
+    for (img, o), dados in zip(pares, exiftool([o['arquivoLocal'] for _, o in pares])):
+        t = Tags(dados)
+        dim_o = _dimensoes(t)
+        dim_m = _dimensoes(Tags(tags_mini.get(img['arquivoLocal']) or {}))
+        if dim_o[0] * dim_o[1] and dim_m[0] * dim_m[1] and dim_o[0] * dim_o[1] < dim_m[0] * dim_m[1]:
+            continue  # menor que a miniatura: não é o original
+        resumo, alertas, gps = resumo_curto(t, o['arquivoLocal'])
+        mime = str(t.get('MIMEType') or o['mime'])
+        o.update(mime=mime, resumo=resumo, alertas=alertas, gps=gps, temExif='EXIF' in t.grupos0(),
+                 temCamera=bool(t.get('Make', 'Model')), largura=dim_o[0], altura=dim_o[1],
+                 miniatura=o['arquivoLocal'] if mime in MOSTRAVEIS and not o['truncado'] else '')
+        img['original'] = o
+    return imagens
+
+
+def resumir_original(o, dim_mini=None):
+    """Item do resumo e alerta que descrevem o original encontrado."""
+    dim = f"{o['largura']} × {o['altura']}" if o.get('largura') else ''
+    valor = ' · '.join(x for x in (dim, tamanho_legivel(o['bytes'])) if x)
+    extras = [x['valor'] for x in o.get('resumo', []) if x.get('chave') in ('camera', 'captura', 'autor', 'software')]
+    if o.get('gps'):
+        al = alerta('vermelho', 'O original desta imagem, ainda no servidor, tem localização GPS '
+                                f"({o['gps']['lat']:.5f}, {o['gps']['lon']:.5f}).")
+    elif o.get('temCamera') or extras:
+        al = alerta('amarelo', 'O original no servidor ainda tem metadados que a miniatura perdeu: '
+                               + '; '.join(extras[:4]) + '.')
+    else:
+        al = alerta('info', f'Achamos o original no servidor ({valor}), mas ele também não tem EXIF.')
+    return item('Original no servidor', valor + (f" · {'; '.join(extras[:2])}" if extras else ''),
+                link=o['url'], chave='original'), al
+
+
+def anexar_original(r, url):
+    """Procura o original de uma imagem baixada de `url` e anexa ao resultado da análise."""
+    if not r.get('ok') or not str(r.get('mime', '')).startswith('image/') or not candidatos_original(url):
+        return r
+    img = {'url': url, 'arquivoLocal': r['arquivoLocal']}
+    buscar_originais([img])
+    o = img.get('original')
+    if not o:
+        if img.get('recusado'):
+            rec = img['recusado']
+            r['resumo'].insert(1, item('Provável original', rec['url'], link=rec['url'], chave='original'))
+            r['alertas'].insert(0, alerta('info', f"O provável original está no servidor, mas ele recusou o download "
+                                                  f"(HTTP {rec['status']}). Abra o link do resumo no navegador."))
+        return r
+    r['original'] = o
+    it, al = resumir_original(o)
+    r['resumo'].insert(1, it)
+    r['alertas'].insert(0, al)
+    if o.get('gps') and not r.get('gps'):
+        r['gps'] = o['gps']
+    r['secoes'].insert(0, {'titulo': 'Original no servidor', 'itens': [item('Endereço', o['url'], link=o['url'])]
+                           + o.get('resumo', []) + [item('Alerta', a['texto']) for a in o.get('alertas', [])]})
+    return r
+
+
+def inspecionar_imagens(lista, max_exif, baixar_exif=True, originais=True):
     """Baixa as primeiras imagens, roda o exiftool em lote e devolve a lista enriquecida."""
     alvo = [i for i in lista if i['url'].startswith('http')][:max_exif] if baixar_exif else []
 
@@ -1010,6 +1196,20 @@ def inspecionar_imagens(lista, max_exif, baixar_exif=True):
             img['miniatura'] = img['arquivoLocal']
         elif mime.startswith('image/'):
             img['miniatura'] = miniatura_embutida(img['arquivoLocal'])
+    if originais:
+        buscar_originais([i for i in validos if str(i.get('mime', '')).startswith('image/')])
+        for img in validos:
+            o = img.get('original')
+            if not o:
+                if img.get('recusado'):
+                    img['resumo'].append(item('Provável original', img['recusado']['url'],
+                                              link=img['recusado']['url'], chave='original'))
+                continue
+            it, al = resumir_original(o)
+            img['resumo'].append(it)
+            img['alertas'].insert(0, al)
+            img['gps'] = img.get('gps') or o.get('gps')
+            img['temCamera'] = img.get('temCamera') or o.get('temCamera')
     for img in lista:
         img.setdefault('titulo', urllib.parse.unquote(img['url'].rstrip('/').rsplit('/', 1)[-1].split('?')[0])[:120]
                        or img['url'])
@@ -1032,7 +1232,7 @@ def normalizar_url(alvo):
     return urllib.parse.urlunsplit((p.scheme, netloc, caminho, p.query, ''))
 
 
-def analisar_url(alvo, max_exif=24, baixar_exif=True, fazer_whois=True):
+def analisar_url(alvo, max_exif=24, baixar_exif=True, fazer_whois=True, originais=True):
     url = normalizar_url(alvo)
     host = urllib.parse.urlsplit(url).hostname
     ex = cf.ThreadPoolExecutor(4)
@@ -1085,8 +1285,10 @@ def analisar_url(alvo, max_exif=24, baixar_exif=True, fazer_whois=True):
     # --- URL que aponta direto para uma mídia: analisa o arquivo
     if mime.startswith(('image/', 'video/', 'audio/')) or mime == 'application/pdf':
         ex_midia = baixar(final, limite=max(LIMITE_IMAGEM, 200 * 1024 * 1024))
-        a = analisar_arquivo(ex_midia['arquivo'], origem_url=final)
+        a = analisar_arquivo(ex_midia['arquivo'], origem_url=final, originais=originais)
         resultado.update({k: a[k] for k in ('titulo', 'subtitulo', 'mime', 'gps', 'miniatura', 'arquivoLocal')})
+        if a.get('original'):
+            resultado['original'] = a['original']
         resultado['resumo'] = a['resumo']
         resultado['alertas'] = a['alertas'] + alertas
         if ex_midia.get('truncado'):
@@ -1182,12 +1384,19 @@ def analisar_url(alvo, max_exif=24, baixar_exif=True, fazer_whois=True):
         if metas.get('robots') and 'noindex' in metas['robots'].lower():
             alertas.append(alerta('info', 'A página pede para não ser indexada (robots noindex).'))
 
-        resultado['imagens'] = inspecionar_imagens(imagens, max_exif, baixar_exif)
+        resultado['imagens'] = inspecionar_imagens(imagens, max_exif, baixar_exif, originais)
         item_imagens['valor'] = str(len(resultado['imagens']) + embutidas)
         com_gps = [i for i in resultado['imagens'] if i.get('gps')]
         com_cam = [i for i in resultado['imagens'] if i.get('temCamera')]
         if com_gps:
             alertas.insert(0, alerta('vermelho', f'{len(com_gps)} imagem(ns) da página têm localização GPS.'))
+        n_orig = [i for i in resultado['imagens'] if i.get('original')]
+        if n_orig:
+            com_meta = [i for i in n_orig if i['original'].get('temCamera') or i['original'].get('gps')
+                        or any(x.get('chave') in ('captura', 'autor') for x in i['original'].get('resumo', []))]
+            alertas.insert(0, alerta('amarelo' if com_meta else 'info',
+                                     f'Original encontrado no servidor para {len(n_orig)} imagem(ns)'
+                                     + (f'; {len(com_meta)} com metadados que a página não mostra.' if com_meta else '.')))
         if com_cam:
             alertas.append(alerta('amarelo', f'{len(com_cam)} imagem(ns) ainda têm os dados da câmera (EXIF não foi limpo).'))
         analisadas = sum(1 for i in resultado['imagens'] if i.get('arquivoLocal'))
@@ -1257,12 +1466,12 @@ def classificar(alvo: str):
     return 'caminho', caminho
 
 
-def analisar(alvo, max_exif=24, baixar_exif=True, fazer_whois=True):
+def analisar(alvo, max_exif=24, baixar_exif=True, fazer_whois=True, originais=True):
     limpar_cache()
     tipo, valor = classificar(alvo)
     try:
         if tipo == 'url':
-            r = analisar_url(valor, max_exif, baixar_exif, fazer_whois)
+            r = analisar_url(valor, max_exif, baixar_exif, fazer_whois, originais)
         elif os.path.isdir(valor):
             r = analisar_pasta(valor, max(max_exif, 200))
         else:
@@ -1299,6 +1508,8 @@ def main(argv=None):
     ap.add_argument('--imagens', type=int, default=24, help='quantas imagens de uma página baixar para ler o EXIF')
     ap.add_argument('--sem-exif-imagens', action='store_true', help='só lista as imagens da página, sem baixar')
     ap.add_argument('--sem-whois', action='store_true', help='não consulta o WHOIS do domínio')
+    ap.add_argument('--sem-originais', action='store_true',
+                    help='não procura no servidor a versão original (com metadados) das miniaturas')
     ap.add_argument('--saida', help='grava o JSON neste arquivo (além de imprimir)')
     ap.add_argument('--origem', help='URL de onde o arquivo foi baixado (só para mostrar)')
     ap.add_argument('--limpar', metavar='DESTINO', help='grava em DESTINO uma cópia do arquivo sem metadados')
@@ -1312,10 +1523,11 @@ def main(argv=None):
             return 1
         return 0
     if a.origem and os.path.isfile(a.alvo):
-        r = analisar_arquivo(a.alvo, origem_url=a.origem)
+        r = analisar_arquivo(a.alvo, origem_url=a.origem, originais=not a.sem_originais)
         r['consultadoEm'] = int(time.time())
     else:
-        r = analisar(a.alvo, max(0, min(a.imagens, 200)), not a.sem_exif_imagens, not a.sem_whois)
+        r = analisar(a.alvo, max(0, min(a.imagens, 200)), not a.sem_exif_imagens, not a.sem_whois,
+                     not a.sem_originais)
     saida = json.dumps(r, ensure_ascii=False)
     if a.saida:
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(a.saida)) or '.')
