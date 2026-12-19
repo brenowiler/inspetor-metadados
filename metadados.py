@@ -1488,6 +1488,122 @@ def analisar(alvo, max_exif=24, baixar_exif=True, fazer_whois=True, originais=Tr
     return r
 
 
+def nome_seguro(url, mime=''):
+    """Nome de arquivo a partir da URL, com a extensão certa para o conteúdo."""
+    p = urllib.parse.urlsplit(url)
+    nome = urllib.parse.unquote(p.path.rstrip('/').rsplit('/', 1)[-1]) or p.hostname or 'imagem'
+    nome = re.sub(r'[\x00-\x1f/\\:*?"<>|]+', '_', nome).strip(' .') or 'imagem'
+    raiz, ext = os.path.splitext(nome)
+    ext_mime = mimetypes.guess_extension(mime or '') or ''
+    if ext_mime == '.jpe':
+        ext_mime = '.jpg'
+    if ext_mime and ext.lower() not in (ext_mime, '.jpeg' if ext_mime == '.jpg' else ext_mime, '.jpg' if ext_mime == '.jpeg' else ''):
+        nome = (raiz if ext.lower() in ('.php', '.aspx', '.ashx', '') or len(ext) > 6 else nome) + ext_mime
+    return nome[:150]
+
+
+def pasta_downloads():
+    try:
+        r = subprocess.run(['xdg-user-dir', 'DOWNLOAD'], capture_output=True, text=True, timeout=5)
+        pasta = r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pasta = ''
+    if not pasta or pasta == os.path.expanduser('~'):
+        pasta = os.path.expanduser('~/Downloads')
+    return os.path.join(pasta, 'Inspetor de Metadados')
+
+
+def baixar_imagens(resultado, pasta, preferir_original=True, urls=None, icones=False):
+    """Salva em `pasta` as imagens de um resultado (página ou imagem única), sem alterar os bytes.
+
+    Usa o original do servidor quando foi encontrado. `urls` limita às imagens
+    com esses endereços (ex.: só as filtradas no app). Grava também indice.csv
+    com a origem e os metadados principais de cada arquivo.
+    """
+    import csv
+    if resultado.get('imagens'):
+        itens = [i for i in resultado['imagens'] if urls is None or i['url'] in urls]
+        if not icones and urls is None and any(i.get('origem') != 'ícone' for i in itens):
+            itens = [i for i in itens if i.get('origem') != 'ícone']
+    elif resultado.get('arquivoLocal') or str(resultado.get('alvo', '')).startswith('http'):
+        itens = [{'url': resultado.get('alvo', ''), 'arquivoLocal': resultado.get('arquivoLocal'),
+                  'mime': resultado.get('mime', ''), 'original': resultado.get('original'),
+                  'resumo': resultado.get('resumo', []), 'gps': resultado.get('gps')}]
+    else:
+        itens = []
+    os.makedirs(pasta, exist_ok=True)
+    usados = set(os.listdir(pasta))
+
+    def destino_para(nome):
+        raiz, ext = os.path.splitext(nome)
+        n, final = 1, nome
+        while final in usados:
+            n += 1
+            final = f'{raiz}-{n}{ext}'
+        usados.add(final)
+        return os.path.join(pasta, final)
+
+    def preparar(img):
+        o = img.get('original') if preferir_original else None
+        fonte = o or img
+        url = fonte.get('url', '')
+        local = fonte.get('arquivoLocal')
+        if not url.startswith('http') and not local:
+            return None
+        try:
+            if not (local and os.path.exists(local)) or fonte.get('truncado'):
+                if not url.startswith('http'):
+                    return {'img': img, 'erro': 'arquivo não encontrado'}
+                r = baixar(url, limite=LIMITE_ORIGINAL)
+                if r['status'] >= 400:
+                    return {'img': img, 'url': url, 'erro': f"HTTP {r['status']}"}
+                local, mime = r['arquivo'], r['mime']
+            else:
+                mime = fonte.get('mime', '')
+        except Exception as e:  # rede
+            return {'img': img, 'url': url, 'erro': str(getattr(e, 'reason', e))[:200]}
+        return {'img': img, 'url': url or local, 'local': local, 'mime': mime, 'original': bool(o)}
+
+    with cf.ThreadPoolExecutor(6) as ex:
+        preparados = [p for p in ex.map(preparar, itens) if p]
+    salvos, erros, vistos = [], [], set()
+    for p in preparados:
+        if p.get('url') in vistos:
+            continue  # a mesma imagem em dois tamanhos que levam ao mesmo original
+        vistos.add(p.get('url'))
+        if p.get('erro'):
+            erros.append({'url': p.get('url') or p['img'].get('url'), 'erro': p['erro']})
+            continue
+        destino = destino_para(nome_seguro(p['url'], p['mime']))
+        shutil.copyfile(p['local'], destino)
+        img = p['img']
+        fonte = img.get('original') if p['original'] else img
+        valores = {x.get('chave'): x['valor'] for x in (fonte.get('resumo') or [])}
+        gps = fonte.get('gps') or {}
+        salvos.append({'arquivo': os.path.basename(destino), 'url': p['url'], 'miniatura': img.get('url', ''),
+                       'original': 'sim' if p['original'] else 'não', 'bytes': os.path.getsize(destino),
+                       'dimensoes': valores.get('dimensoes', ''), 'camera': valores.get('camera', ''),
+                       'captura': valores.get('captura', ''), 'autor': valores.get('autor', ''),
+                       'software': valores.get('software', ''),
+                       'gps': f"{gps['lat']:.6f}, {gps['lon']:.6f}" if gps.get('lat') is not None else ''})
+    if salvos:
+        indice = os.path.join(pasta, 'indice.csv')
+        novo = not os.path.exists(indice)
+        with open(indice, 'a', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=list(salvos[0]))
+            if novo:
+                w.writeheader()
+            w.writerows(salvos)
+    return {'ok': bool(salvos) or not erros, 'pasta': pasta, 'salvos': salvos, 'erros': erros,
+            'originais': sum(1 for x in salvos if x['original'] == 'sim')}
+
+
+def pasta_para(resultado):
+    """Subpasta padrão de Downloads para um resultado: site e data."""
+    host = urllib.parse.urlsplit(str(resultado.get('alvo', ''))).hostname or 'arquivos'
+    return os.path.join(pasta_downloads(), f"{host} {time.strftime('%Y-%m-%d %H%M%S')}")
+
+
 def remover_metadados(origem, destino):
     """Grava uma cópia sem metadados (mantém a orientação e o perfil de cor)."""
     if not tem('exiftool'):
@@ -1513,7 +1629,24 @@ def main(argv=None):
     ap.add_argument('--saida', help='grava o JSON neste arquivo (além de imprimir)')
     ap.add_argument('--origem', help='URL de onde o arquivo foi baixado (só para mostrar)')
     ap.add_argument('--limpar', metavar='DESTINO', help='grava em DESTINO uma cópia do arquivo sem metadados')
+    ap.add_argument('--baixar', metavar='PASTA', nargs='?', const='',
+                    help='salva as imagens (originais quando houver) em PASTA; sem PASTA, em Downloads/Inspetor de '
+                         'Metadados. O alvo pode ser uma URL ou um JSON salvo com --saida')
+    ap.add_argument('--so-miniaturas', action='store_true', help='com --baixar: não troca pelo original')
     a = ap.parse_args(argv)
+    if a.baixar is not None:
+        if a.alvo.endswith('.json') and os.path.isfile(a.alvo):
+            with open(a.alvo, encoding='utf-8') as f:
+                r = json.load(f)
+        else:
+            r = analisar(a.alvo, max(0, min(a.imagens, 200)), True, False, not a.so_miniaturas)
+        if not r.get('ok'):
+            print(json.dumps(r, ensure_ascii=False))
+            return 1
+        pasta = os.path.expanduser(a.baixar) if a.baixar else pasta_para(r)
+        res = baixar_imagens(r, pasta, not a.so_miniaturas)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res['ok'] else 1
     if a.limpar:
         try:
             remover_metadados(os.path.expanduser(a.alvo), os.path.expanduser(a.limpar))

@@ -45,6 +45,38 @@ câmera, a data e hora da captura, o nome do fotógrafo e o copyright.
 - Desligue em **Preferências › Procurar a versão original das imagens no
   servidor**, ou com `--sem-originais` no leitor.
 
+## Baixar
+
+As imagens são salvas como vieram do servidor, sem recompressão, então os
+metadados vão junto. Quando o original foi encontrado, ele é salvo no lugar
+da miniatura.
+
+- **Página:** botão **Baixar imagens** no resumo, **Menu › Baixar…** ou
+  **Ctrl+D**. Você escolhe a pasta e o app cria nela uma subpasta
+  `<site> <data e hora>` com as imagens (sem os ícones do site e sem
+  repetir a mesma imagem em dois tamanhos). Com um filtro ativo na aba
+  *Imagens*, ou pelo botão de download ao lado dos filtros, só as imagens
+  mostradas são baixadas.
+- **Imagem ou vídeo de uma URL:** **Baixar** (ou **Baixar original**) pede
+  onde salvar o arquivo.
+- **Painel da barra:** o botão de download salva em
+  `~/Downloads/Inspetor de Metadados/<site> <data e hora>/` e avisa com uma
+  notificação com o botão **Abrir pasta**.
+- Junto vai o `indice.csv`: arquivo, endereço de origem, miniatura, se é o
+  original, tamanho, dimensões, câmera, data de captura, autor, software e
+  GPS de cada imagem.
+
+Pela linha de comando:
+
+```bash
+python3 metadados.py https://www.exemplo.com.br/noticia --baixar
+python3 metadados.py https://www.exemplo.com.br/noticia --baixar ~/Imagens/noticia
+python3 metadados.py resultado.json --baixar        # a partir de um JSON salvo com --saida
+```
+
+`--so-miniaturas` baixa as imagens como aparecem na página, sem trocar pelo
+original.
+
 Quando não há original no servidor, ainda vale tentar: a busca reversa de
 imagem (Google Lens, TinEye, Bing) às vezes acha a foto no Flickr ou num
 portfólio com o EXIF intacto; a cópia de quem tirou a foto (celular, nuvem,
@@ -82,7 +114,7 @@ O resumo destaca o que pode expor alguém ou indicar edição:
   *Todos os metadados* (todas as seções, com filtro) e *Imagens* (grade das
   imagens da página ou da pasta, com filtro e o botão "Só com câmera ou
   GPS"). Clique numa imagem para ver os metadados dela; a seta volta.
-- **Menu:** copiar resumo, exportar JSON, **salvar cópia sem metadados**
+- **Menu:** baixar, copiar resumo, exportar JSON, **salvar cópia sem metadados**
   (mantém orientação e perfil de cor), abrir com o app padrão,
   preferências e limpar o cache.
 - **Integração:** aparece no menu de aplicativos, em **Abrir com** para
@@ -95,6 +127,7 @@ O resumo destaca o que pode expor alguém ou indicar edição:
 | Ctrl+L | Ir para o campo de endereço |
 | Ctrl+V | Analisar a área de transferência |
 | Ctrl+S | Exportar JSON |
+| Ctrl+D | Baixar (imagens da página ou o arquivo) |
 | Ctrl+Shift+C | Copiar resumo |
 | Alt+← ou Backspace | Voltar |
 
@@ -109,6 +142,7 @@ O resumo destaca o que pode expor alguém ou indicar edição:
 - as imagens da página ou da pasta, com as que têm GPS ou câmera primeiro;
   clique numa para analisá-la;
 - **Ver tudo**, que abre o app com o mesmo resultado, sem baixar de novo;
+- **Baixar** (ícone de download), que salva as imagens em Downloads;
 - as análises recentes.
 
 | Clique / tecla | Ação |

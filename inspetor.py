@@ -10,6 +10,7 @@ Arraste arquivos, pastas ou links para a janela, ou cole com Ctrl+V.
 """
 import json
 import os
+import shutil
 import sys
 import threading
 import urllib.parse
@@ -130,6 +131,7 @@ class Janela(Adw.ApplicationWindow):
 
         menu = Gio.Menu()
         sec = Gio.Menu()
+        sec.append('Baixar…', 'win.baixar')
         sec.append('Copiar resumo', 'win.copiar-resumo')
         sec.append('Exportar JSON…', 'win.exportar')
         sec.append('Salvar cópia sem metadados…', 'win.limpar')
@@ -149,6 +151,7 @@ class Janela(Adw.ApplicationWindow):
                            ('abrir-pasta', lambda *_: self.escolher_arquivo(pasta=True)),
                            ('copiar-resumo', lambda *_: self.copiar_resumo()),
                            ('exportar', lambda *_: self.exportar()),
+                           ('baixar', lambda *_: self.baixar()),
                            ('limpar', lambda *_: self.salvar_limpo()),
                            ('abrir-externo', lambda *_: self.abrir_externo()),
                            ('preferencias', lambda *_: self.preferencias()),
@@ -159,7 +162,7 @@ class Janela(Adw.ApplicationWindow):
             a = Gio.SimpleAction.new(nome, None)
             a.connect('activate', func)
             self.add_action(a)
-        for nome in ('copiar-resumo', 'exportar', 'limpar', 'abrir-externo'):
+        for nome in ('copiar-resumo', 'exportar', 'limpar', 'abrir-externo', 'baixar'):
             self.lookup_action(nome).set_enabled(False)
 
         # ---------- páginas
@@ -215,6 +218,9 @@ class Janela(Adw.ApplicationWindow):
         self.so_exif.connect('toggled', lambda *_: self.grade.invalidate_filter())
         filtros.append(self.busca_img)
         filtros.append(self.so_exif)
+        baixar_vis = Gtk.Button(icon_name='folder-download-symbolic', tooltip_text='Baixar as imagens mostradas')
+        baixar_vis.connect('clicked', lambda *_: self.baixar(so_visiveis=True))
+        filtros.append(baixar_vis)
         img.append(filtros)
         self.grade = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, max_children_per_line=8,
                                  min_children_per_line=2, row_spacing=6, column_spacing=6, valign=Gtk.Align.START,
@@ -400,7 +406,7 @@ class Janela(Adw.ApplicationWindow):
             self.pag_erro.set_description(GLib.markup_escape_text(r.get('erro') or 'Erro desconhecido'))
             self.pilha.set_visible_child_name('erro')
             self.recarregar.set_visible(False)
-            for nome in ('copiar-resumo', 'exportar', 'limpar', 'abrir-externo'):
+            for nome in ('copiar-resumo', 'exportar', 'limpar', 'abrir-externo', 'baixar'):
                 self.lookup_action(nome).set_enabled(False)
             return
         self.resultado = r
@@ -411,6 +417,7 @@ class Janela(Adw.ApplicationWindow):
         self.lookup_action('copiar-resumo').set_enabled(True)
         self.lookup_action('exportar').set_enabled(True)
         self.lookup_action('abrir-externo').set_enabled(True)
+        self.lookup_action('baixar').set_enabled(self._pode_baixar(r))
         self.lookup_action('limpar').set_enabled(bool(local) and str(r.get('mime', '')).startswith(('image/', 'video/', 'audio/')))
         self._desenhar_resumo(r)
         self._desenhar_detalhes(r)
@@ -459,6 +466,9 @@ class Janela(Adw.ApplicationWindow):
         if r.get('arquivoLocal') and not alvo.startswith('http'):
             botoes.append(self._botao('Abrir', 'document-open-symbolic', lambda: self.abrir_uri(r['arquivoLocal'])))
             botoes.append(self._botao('Mostrar na pasta', 'folder-open-symbolic', lambda: self._mostrar_na_pasta(r['arquivoLocal'])))
+        if self._pode_baixar(r):
+            rot = 'Baixar imagens' if r.get('imagens') else 'Baixar original' if r.get('original') else 'Baixar'
+            botoes.append(self._botao(rot, 'folder-download-symbolic', self.baixar))
         if r.get('original'):
             o = r['original']
             botoes.append(self._botao('Ver original', 'zoom-in-symbolic',
@@ -668,13 +678,96 @@ class Janela(Adw.ApplicationWindow):
             threading.Thread(target=trabalho, daemon=True).start()
         dlg.save(self, None, pronto)
 
+    def _pode_baixar(self, r):
+        if not r or not str(r.get('alvo', '')).startswith('http'):
+            return False
+        return bool(r.get('imagens')) or str(r.get('mime', '')).startswith(('image/', 'video/', 'audio/'))
+
+    def _visiveis(self):
+        urls, f = set(), self.grade.get_first_child()
+        while f:
+            if self._filtro_imagem(f):
+                urls.add(f.dados['url'])
+            f = f.get_next_sibling()
+        return urls
+
+    def baixar(self, so_visiveis=False):
+        """Página: escolhe a pasta e salva as imagens (originais quando houver). Imagem: salva o arquivo."""
+        r = self.resultado
+        if not self._pode_baixar(r):
+            return
+        downloads = metadados.pasta_downloads()
+        os.makedirs(downloads, exist_ok=True)
+        filtrado = so_visiveis or bool(self.busca_img.get_text().strip()) or self.so_exif.get_active()
+        urls = self._visiveis() if r.get('imagens') and filtrado else None
+
+        def concluir(res):
+            n, orig = len(res['salvos']), res['originais']
+            if n == 1 and not r.get('imagens'):
+                msg = 'Original salvo' if orig else 'Arquivo salvo'
+            else:
+                msg = f'{n} arquivo(s) salvos' + (f', {orig} original(is)' if orig else '')
+            if res['erros']:
+                msg += f" · {len(res['erros'])} falharam"
+            t = Adw.Toast(title=msg, timeout=6, button_label='Abrir pasta')
+            t.connect('button-clicked', lambda *_: self.abrir_uri(res['pasta']))
+            self.toasts.add_toast(t)
+            return False
+
+        def rodar(pasta):
+            self.toast('Baixando…')
+
+            def trabalho():
+                try:
+                    res = metadados.baixar_imagens(r, pasta, True, urls)
+                except Exception as e:
+                    res = {'salvos': [], 'erros': [{'erro': str(e)}], 'originais': 0, 'pasta': pasta}
+                GLib.idle_add(concluir, res)
+            threading.Thread(target=trabalho, daemon=True).start()
+
+        if r.get('imagens'):
+            dlg = Gtk.FileDialog(title='Onde salvar as imagens', initial_folder=Gio.File.new_for_path(downloads))
+
+            def pasta_escolhida(d, res):
+                try:
+                    f = d.select_folder_finish(res)
+                except GLib.Error:
+                    return
+                rodar(os.path.join(f.get_path(), os.path.basename(metadados.pasta_para(r))))
+            dlg.select_folder(self, None, pasta_escolhida)
+        else:
+            fonte = r.get('original') or r
+            nome = metadados.nome_seguro(fonte.get('url') or r['alvo'], fonte.get('mime') or r.get('mime', ''))
+            dlg = Gtk.FileDialog(title='Salvar', initial_name=nome, initial_folder=Gio.File.new_for_path(downloads))
+
+            def arquivo_escolhido(d, res):
+                try:
+                    f = d.save_finish(res)
+                except GLib.Error:
+                    return
+                destino = f.get_path()
+
+                def trabalho():
+                    try:
+                        tmp = os.path.join(metadados.pasta_cache('baixados'), 'salvar-' + str(os.getpid()))
+                        shutil.rmtree(tmp, ignore_errors=True)
+                        res = metadados.baixar_imagens(r, tmp, True)
+                        if res['salvos']:
+                            shutil.move(os.path.join(tmp, res['salvos'][0]['arquivo']), destino)
+                        shutil.rmtree(tmp, ignore_errors=True)
+                        res['pasta'] = os.path.dirname(destino)
+                    except Exception as e:
+                        res = {'salvos': [], 'erros': [{'erro': str(e)}], 'originais': 0, 'pasta': os.path.dirname(destino)}
+                    GLib.idle_add(concluir, res)
+                threading.Thread(target=trabalho, daemon=True).start()
+            dlg.save(self, None, arquivo_escolhido)
+
     def abrir_externo(self):
         r = self.resultado
         if r:
             self.abrir_uri(r['alvo'] if r['alvo'].startswith('http') or not r.get('arquivoLocal') else r['arquivoLocal'])
 
     def limpar_cache(self):
-        import shutil
         shutil.rmtree(metadados.CACHE, ignore_errors=True)
         self.toast('Cache apagado')
 
@@ -730,6 +823,7 @@ class App(Adw.Application):
         self.set_accels_for_action('win.focar', ['<Ctrl>l'])
         self.set_accels_for_action('win.copiar-resumo', ['<Ctrl><Shift>c'])
         self.set_accels_for_action('win.exportar', ['<Ctrl>s'])
+        self.set_accels_for_action('win.baixar', ['<Ctrl>d'])
         self.set_accels_for_action('window.close', ['<Ctrl>w'])
 
     def do_startup(self):

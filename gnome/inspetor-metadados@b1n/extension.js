@@ -315,6 +315,47 @@ class Indicador extends PanelMenu.Button {
         return this._fonte;
     }
 
+    // Salva as imagens do último resultado em Downloads/Inspetor de Metadados/<site data>/,
+    // trocando cada miniatura pelo original quando ele foi encontrado.
+    _baixar() {
+        if (this._baixando || !this._arquivoResultado) return;
+        const argv = ['python3', '-I', `${this._ext.path}/metadados.py`, this._arquivoResultado, '--baixar'];
+        let proc;
+        try {
+            proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
+        } catch (e) {
+            this._enviar('Não deu para baixar', 'Não foi possível executar o python3.', false);
+            return;
+        }
+        this._baixando = proc;
+        this._desenhar();
+        proc.communicate_utf8_async(null, null, (p, res) => {
+            let out = '';
+            try {
+                [, out] = p.communicate_utf8_finish(res);
+            } catch (e) {}
+            this._baixando = null;
+            let r = null;
+            try {
+                r = JSON.parse(out.trim());
+            } catch (e) {}
+            if (!r?.salvos?.length) {
+                this._enviar('Não deu para baixar', r?.erros?.[0]?.erro ?? r?.erro ?? 'O leitor não respondeu.', false);
+            } else {
+                const n = r.salvos.length;
+                let corpo = r.originais ? `${r.originais} trocada(s) pelo original do servidor.` : '';
+                if (r.erros?.length) corpo += ` ${r.erros.length} falharam.`;
+                const fonte = this._fonteNotificacoes();
+                const notif = new MessageTray.Notification({source: fonte,
+                    title: n === 1 ? `Salvo: ${r.salvos[0].arquivo}` : `${n} arquivos salvos`, body: corpo.trim()});
+                notif.addAction('Abrir pasta', () => this._abrirUrl(r.pasta));
+                notif.connect('activated', () => this._abrirUrl(r.pasta));
+                fonte.addNotification(notif);
+            }
+            this._desenhar();
+        });
+    }
+
     _enviar(titulo, corpo, critica, comAcao = false, gicon = null) {
         const fonte = this._fonteNotificacoes();
         const params = {source: fonte, title: titulo, body: corpo ?? ''};
@@ -502,6 +543,13 @@ class Indicador extends PanelMenu.Button {
         const alvo = r.alvo ?? '';
         acoes.add_child(this._botaoAcao(alvo.startsWith('http') ? 'web-browser-symbolic' : 'document-open-symbolic',
             'Abrir', () => this._abrirUrl(alvo.startsWith('http') || !r.arquivoLocal ? alvo : r.arquivoLocal)));
+        const baixavel = alvo.startsWith('http') && ((r.imagens ?? []).length > 0 ||
+            /^(image|video|audio)\//.test(r.mime ?? ''));
+        if (baixavel) {
+            acoes.add_child(this._botaoAcao('folder-download-symbolic',
+                r.imagens?.length ? 'Baixar as imagens (originais quando houver)' : 'Baixar',
+                () => this._baixar(), !this._baixando));
+        }
         acoes.add_child(this._botaoAcao('edit-copy-symbolic', 'Copiar resumo', () => {
             const linhas = [r.titulo, r.alvo, ''].concat((r.resumo ?? []).map(i => `${i.rotulo}: ${i.valor}`));
             if (r.alertas?.length) linhas.push('', 'Alertas:', ...r.alertas.map(a => `- ${a.texto}`));
@@ -587,6 +635,7 @@ class Indicador extends PanelMenu.Button {
 
     destroy() {
         this._parar();
+        this._baixando?.force_exit();
         this._settings.disconnectObject(this);
         this._fonte?.destroy();
         super.destroy();
