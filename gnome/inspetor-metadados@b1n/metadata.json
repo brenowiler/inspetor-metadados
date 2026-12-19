@@ -1,0 +1,9 @@
+{
+  "uuid": "inspetor-metadados@b1n",
+  "name": "Inspetor de Metadados",
+  "description": "Mostra os metadados (EXIF, GPS, XMP, IPTC, QuickTime…) de imagens, vídeos e pastas, e as informações e imagens de uma URL, num painel na barra superior. Avisa quando um arquivo tem localização GPS, número de série ou sinais de edição.",
+  "shell-version": ["46", "47", "48", "49"],
+  "url": "https://github.com/brenowiler/inspetor-metadados",
+  "settings-schema": "org.gnome.shell.extensions.inspetor-metadados",
+  "version-name": "1.0.0"
+}

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.inspetor-metadados" path="/org/gnome/shell/extensions/inspetor-metadados/">
+    <key name="atalho" type="as">
+      <default><![CDATA[['<Super><Shift>i']]]></default>
+      <summary>Atalho que analisa a área de transferência e abre o painel</summary>
+    </key>
+    <key name="notificar" type="b">
+      <default>true</default>
+      <summary>Notificar quando uma análise termina com o painel fechado</summary>
+    </key>
+    <key name="tamanho-historico" type="i">
+      <range min="0" max="30"/>
+      <default>8</default>
+      <summary>Quantas análises recentes guardar</summary>
+    </key>
+    <key name="historico" type="as">
+      <default>[]</default>
+      <summary>Análises recentes (JSON)</summary>
+    </key>
+  </schema>
+</schemalist>

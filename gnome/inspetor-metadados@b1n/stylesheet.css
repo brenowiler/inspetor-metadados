@@ -1,0 +1,56 @@
+/* Inspetor de Metadados: herda fonte e cores do tema do Shell. */
+.inspetor-icone.inspetor-alerta-vermelho { color: #fa6d80; }
+.inspetor-icone.inspetor-alerta-amarelo { color: #ffd330; }
+
+.inspetor-vermelho { color: #fa6d80; }
+.inspetor-amarelo { color: #ffd330; }
+.inspetor-info { color: #78aeed; }
+
+.inspetor-item { padding: 0; spacing: 0; }
+.inspetor-item:hover, .inspetor-item:focus { background-color: transparent; }
+.inspetor-conteudo { width: 436px; padding: 6px 16px 6px 8px; spacing: 8px; }
+.inspetor-corpo { spacing: 6px; }
+.inspetor-secao-caixa { spacing: 6px; padding-top: 2px; }
+.inspetor-lista { spacing: 0; }
+
+.inspetor-entrada-linha { spacing: 4px; }
+.inspetor-entrada { min-height: 28px; }
+.inspetor-estado { spacing: 8px; padding: 4px; }
+
+.inspetor-cabecalho { spacing: 12px; }
+.inspetor-foto { border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.15); }
+.inspetor-foto-vazia { background-color: rgba(255, 255, 255, 0.06); }
+.inspetor-icone-grande { icon-size: 64px; width: 96px; color: rgba(255, 255, 255, 0.6); }
+.inspetor-titulo { font-weight: bold; font-size: 1.1em; }
+.inspetor-legenda, .inspetor-rodape { color: rgba(255, 255, 255, 0.55); font-size: 0.85em; }
+.inspetor-acoes { spacing: 4px; padding-top: 4px; }
+.inspetor-acao { padding: 5px; border-radius: 6px; border: 1px solid transparent; }
+.inspetor-acao:hover, .inspetor-acao:focus { background-color: rgba(255, 255, 255, 0.10); border-color: rgba(255, 255, 255, 0.2); }
+.inspetor-acao:insensitive { color: rgba(255, 255, 255, 0.3); }
+.inspetor-acao-icone { icon-size: 16px; }
+.inspetor-botao { padding: 4px 10px; border-radius: 6px; background-color: rgba(255, 255, 255, 0.08); }
+.inspetor-botao:hover, .inspetor-botao:focus { background-color: rgba(255, 255, 255, 0.16); }
+.inspetor-botao.destaque { background-color: rgba(53, 132, 228, 0.6); }
+.inspetor-botao.destaque:hover { background-color: rgba(53, 132, 228, 0.8); }
+
+.inspetor-separador { height: 1px; background-color: rgba(255, 255, 255, 0.12); }
+.inspetor-secao { font-size: 0.8em; font-weight: bold; color: rgba(255, 255, 255, 0.55); }
+
+.inspetor-linha { spacing: 8px; padding: 3px 4px; }
+.inspetor-glifo { icon-size: 14px; width: 18px; }
+.inspetor-linha-sub { color: rgba(255, 255, 255, 0.5); font-size: 0.85em; }
+.inspetor-alerta-texto { font-size: 0.95em; }
+.inspetor-chave { width: 130px; color: rgba(255, 255, 255, 0.55); font-size: 0.9em; }
+.inspetor-valor { font-size: 0.95em; }
+
+.inspetor-clicavel { border-radius: 6px; padding: 0; }
+.inspetor-clicavel:hover, .inspetor-clicavel:focus { background-color: rgba(255, 255, 255, 0.07); }
+
+.inspetor-grade { spacing: 4px; padding-top: 2px; }
+.inspetor-grade-fila { spacing: 4px; }
+.inspetor-miniatura { border-radius: 6px; padding: 0; }
+.inspetor-miniatura:hover .inspetor-foto, .inspetor-miniatura:focus .inspetor-foto { border-color: rgba(255, 255, 255, 0.7); }
+.inspetor-selo { icon-size: 14px; margin: 3px; }
+
+.inspetor-link { color: rgba(255, 255, 255, 0.55); font-size: 0.85em; padding: 4px 4px 0 0; }
+.inspetor-link:hover { color: #ffffff; text-decoration: underline; }
