@@ -30,6 +30,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -40,6 +41,22 @@ AGENTE = f'Mozilla/5.0 (X11; Linux x86_64) InspetorMetadados/{VERSAO} (+https://
 LIMITE_HTML = 5 * 1024 * 1024
 LIMITE_IMAGEM = 25 * 1024 * 1024
 LIMITE_ORIGINAL = 60 * 1024 * 1024
+LIMITE_AMOSTRA = 8 * 1024 * 1024        # começo de vídeos e áudios, para ler os metadados
+LIMITE_MIDIA = 4 * 1024 ** 3            # download de um vídeo ou áudio
+EXT_VIDEO = r'(?:mp4|m4v|mov|webm|mkv|avi|ogv|3gp|ts|m2ts|flv|wmv)'
+EXT_AUDIO = r'(?:mp3|m4a|aac|ogg|oga|opus|wav|flac|wma|weba)'
+EMBEDS = [  # (padrão do iframe, nome, tipo, como montar a página do vídeo)
+    (r'(?:youtube(?:-nocookie)?\.com/embed/|youtu\.be/)([\w-]{6,})', 'YouTube', 'video',
+     'https://www.youtube.com/watch?v={}'),
+    (r'player\.vimeo\.com/video/(\d+)', 'Vimeo', 'video', 'https://vimeo.com/{}'),
+    (r'dailymotion\.com/embed/video/(\w+)', 'Dailymotion', 'video', 'https://www.dailymotion.com/video/{}'),
+    (r'(?:player\.)?twitch\.tv/\?.*video=v?(\d+)', 'Twitch', 'video', 'https://www.twitch.tv/videos/{}'),
+    (r'w\.soundcloud\.com/player/\?url=([^&]+)', 'SoundCloud', 'audio', '{}'),
+    (r'open\.spotify\.com/embed/(episode|track)/(\w+)', 'Spotify', 'audio', None),
+    (r'(?:www\.)?instagram\.com/(?:p|reel)/([\w-]+)/embed', 'Instagram', 'video', 'https://www.instagram.com/p/{}/'),
+    (r'(?:www\.)?facebook\.com/plugins/video\.php\?.*href=([^&]+)', 'Facebook', 'video', '{}'),
+    (r'(?:www\.)?tiktok\.com/embed(?:/v2)?/(\d+)', 'TikTok', 'video', 'https://www.tiktok.com/embed/v2/{}'),
+]
 TEMPO_REDE = 20
 CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'inspetor-metadados')
 
@@ -784,7 +801,8 @@ class LeitorPagina(html.parser.HTMLParser):
         self.meta = []          # (nome, conteúdo)
         self.links_rel = []     # (rel, href, tipo)
         self.imagens = []       # dicts
-        self.videos = []
+        self.midias = []        # vídeos e áudios: dicts
+        self._pai_midia = ''
         self.lang = ''
         self.charset = ''
         self.contagem = {'h1': 0, 'h2': 0, 'a': 0, 'script': 0, 'form': 0, 'iframe': 0, 'img': 0}
@@ -807,6 +825,30 @@ class LeitorPagina(html.parser.HTMLParser):
         if u:
             self.imagens.append({'url': u, 'origem': origem, 'alt': (alt or '').strip()[:300],
                                  'largura': larg, 'altura': alt_px})
+
+    def _midia(self, url, origem, tipo=None, so_embed=False):
+        u = self.absoluto(url)
+        if not u or u == 'data:' or u.startswith('blob:'):
+            return
+        for padrao, nome, tipo_embed, modelo in EMBEDS:
+            m = re.search(padrao, u, re.I)
+            if m:
+                if modelo is None:  # Spotify
+                    pagina = f'https://open.spotify.com/{m.group(1)}/{m.group(2)}'
+                else:
+                    pagina = modelo.format(urllib.parse.unquote(m.group(1)))
+                self.midias.append({'url': pagina, 'origem': f'{origem} {nome}'.strip(), 'tipoMidia': tipo_embed,
+                                    'streaming': True, 'plataforma': nome})
+                return
+        if so_embed:
+            return
+        caminho = urllib.parse.urlsplit(u).path.lower()
+        streaming = caminho.endswith(('.m3u8', '.mpd'))
+        if not tipo:
+            tipo = 'audio' if re.search(rf'\.{EXT_AUDIO}$', caminho) else 'video' \
+                if re.search(rf'\.{EXT_VIDEO}$', caminho) or streaming else None
+        if tipo:
+            self.midias.append({'url': u, 'origem': origem, 'tipoMidia': tipo, 'streaming': streaming})
 
     def _srcset(self, valor, origem, alt=''):
         # pega o maior candidato do srcset
@@ -843,10 +885,9 @@ class LeitorPagina(html.parser.HTMLParser):
                 if chave.lower() in ('og:image', 'og:image:url', 'og:image:secure_url', 'twitter:image',
                                      'twitter:image:src', 'thumbnail', 'msapplication-tileimage', 'image'):
                     self._img(a['content'], chave.lower())
-                elif chave.lower() in ('og:video', 'og:video:url', 'og:video:secure_url', 'twitter:player:stream'):
-                    u = self.absoluto(a['content'])
-                    if u:
-                        self.videos.append({'url': u, 'origem': chave.lower()})
+                elif chave.lower() in ('og:video', 'og:video:url', 'og:video:secure_url', 'twitter:player:stream',
+                                       'og:audio', 'og:audio:url', 'og:audio:secure_url'):
+                    self._midia(a['content'], chave.lower(), 'audio' if 'audio' in chave.lower() else 'video')
         elif tag == 'link':
             rel = a.get('rel', '').lower()
             href = self.absoluto(a.get('href'))
@@ -874,16 +915,20 @@ class LeitorPagina(html.parser.HTMLParser):
             if a.get('srcset'):
                 self._srcset(a['srcset'], 'picture')
             elif a.get('src'):
-                u = self.absoluto(a['src'])
-                if u and (a.get('type', '').startswith('video') or re.search(r'\.(mp4|webm|mov|m4v)(\?|$)', u, re.I)):
-                    self.videos.append({'url': u, 'origem': 'video source'})
-        elif tag == 'video':
+                tipo = 'audio' if a.get('type', '').startswith('audio') or self._pai_midia == 'audio' else \
+                    'video' if a.get('type', '').startswith(('video', 'application/x-mpegurl', 'application/vnd.apple'))\
+                    or self._pai_midia == 'video' else None
+                self._midia(a['src'], f'<{self._pai_midia or "source"}> source', tipo)
+        elif tag in ('video', 'audio'):
+            self._pai_midia = tag
             if a.get('poster'):
                 self._img(a['poster'], 'poster de vídeo')
-            if a.get('src'):
-                u = self.absoluto(a['src'])
-                if u:
-                    self.videos.append({'url': u, 'origem': 'video'})
+            for attr in ('src', 'data-src'):
+                if a.get(attr):
+                    self._midia(a[attr], f'<{tag}>', tag)
+                    break
+        elif tag in ('iframe', 'embed'):
+            self._midia(a.get('src') or a.get('data-src'), tag, None, so_embed=True)
         elif tag == 'a':
             href = self.absoluto(a.get('href'))
             if href and href != 'data:':
@@ -895,6 +940,8 @@ class LeitorPagina(html.parser.HTMLParser):
                 if re.search(r'\.(jpe?g|png|gif|webp|heic|tiff?|avif)$', p.path, re.I) and not p.query \
                         and ':' not in p.path.rsplit('/', 1)[-1]:
                     self._img(href, 'link para imagem')
+                elif re.search(rf'\.(?:{EXT_VIDEO}|{EXT_AUDIO}|m3u8|mpd)$', p.path, re.I):
+                    self._midia(href, 'link para mídia')
         elif tag == 'script':
             if a.get('type', '').lower() == 'application/ld+json':
                 self._no_jsonld = True
@@ -907,6 +954,8 @@ class LeitorPagina(html.parser.HTMLParser):
                 self._img(u, 'fundo CSS')
 
     def handle_endtag(self, tag):
+        if tag in ('video', 'audio'):
+            self._pai_midia = ''
         if tag == 'title':
             self._no_titulo = False
         elif tag == 'h1':
@@ -1218,6 +1267,113 @@ def inspecionar_imagens(lista, max_exif, baixar_exif=True, originais=True):
     return lista
 
 
+def info_ytdlp(url):
+    """Metadados de um vídeo de plataforma ou streaming pelo yt-dlp, sem baixar o vídeo."""
+    erro = []
+    try:
+        r = subprocess.run(['yt-dlp', '-J', '--no-warnings', '--no-playlist', '--skip-download', '--', url],
+                           capture_output=True, timeout=60)
+        d = json.loads(r.stdout.decode('utf-8', 'replace') or 'null')
+        erro = r.stderr.decode('utf-8', 'replace').strip().splitlines()[-1:]
+    except (subprocess.TimeoutExpired, ValueError, OSError) as e:
+        d, erro = None, [str(e)]
+    if not d:
+        return None, erro
+    resumo = []
+    for rot, chave in (('Título', 'title'), ('Canal / autor', 'uploader'), ('Publicado em', 'upload_date'),
+                       ('Duração', 'duration_string'), ('Visualizações', 'view_count'), ('Plataforma', 'extractor_key')):
+        v = d.get(chave)
+        if v not in (None, ''):
+            if chave == 'upload_date' and re.match(r'^\d{8}$', str(v)):
+                v = f'{v[:4]}-{v[4:6]}-{v[6:]}'
+            elif chave == 'duration_string' and re.match(r'^\d+$', str(v)):
+                v = f'0:{int(v):02d}'  # o yt-dlp escreve "3" para três segundos
+            resumo.append(item(rot, v, chave={'title': 'titulo', 'uploader': 'autor', 'upload_date': 'captura',
+                                              'duration_string': 'duracao'}.get(chave)))
+    if d.get('width') and d.get('height'):
+        resumo.append(item('Dimensões', f"{d['width']} × {d['height']}", chave='dimensoes'))
+    if d.get('location'):
+        resumo.append(item('Local', d['location']))
+    return d, resumo
+
+
+def inspecionar_midias(lista, max_n=8):
+    """Lê os metadados dos vídeos e áudios de uma página sem baixá-los inteiros.
+
+    Arquivos diretos: baixa só o começo (até 8 MB), onde os metadados costumam
+    estar, e passa pelo exiftool e ffprobe. Plataformas e streaming: yt-dlp, se houver.
+    """
+    def um(m):
+        m.setdefault('titulo', urllib.parse.unquote(m['url'].rstrip('/').rsplit('/', 1)[-1].split('?')[0])[:120]
+                     or m['url'])
+        m.setdefault('resumo', [])
+        m.setdefault('alertas', [])
+        if m.get('plataforma'):
+            m['titulo'] = f"{m['plataforma']}: {m['url'].rstrip('/').rsplit('/', 1)[-1].replace('watch?v=', '')}"
+        if m.get('streaming'):
+            if not tem('yt-dlp'):
+                return m
+            d, resumo = info_ytdlp(m['url'])
+            if not d:
+                m['erro'] = 'yt-dlp: ' + ' '.join(resumo)[:200] if resumo else 'yt-dlp não leu'
+                return m
+            m['resumo'] = resumo
+            m['titulo'] = d.get('title') or m['titulo']
+            m['duracao'] = d.get('duration')
+            if d.get('thumbnail'):
+                try:
+                    th = baixar(d['thumbnail'])
+                    if th['status'] < 400:
+                        m['miniatura'] = th['arquivo'] if th['mime'] in MOSTRAVEIS else ''
+                except Exception:  # sem miniatura não é erro
+                    pass
+            return m
+        try:
+            r = abrir(m['url'], limite=LIMITE_AMOSTRA, faixa=f'bytes=0-{LIMITE_AMOSTRA - 1}', timeout=30)
+        except Exception as e:  # rede
+            m['erro'] = str(getattr(e, 'reason', e))[:200]
+            return m
+        if r['status'] >= 400:
+            m['erro'] = f"HTTP {r['status']}"
+            return m
+        m['mime'] = cabecalho(r, 'Content-Type').split(';')[0].strip().lower()
+        total = re.search(r'/(\d+)$', cabecalho(r, 'Content-Range'))
+        m['bytes'] = int(total.group(1)) if total else int(cabecalho(r, 'Content-Length') or len(r['corpo']))
+        if m['mime'].startswith('text/'):
+            m['erro'] = 'não é mídia'
+            return m
+        ext = mimetypes.guess_extension(m['mime']) or os.path.splitext(urllib.parse.urlsplit(m['url']).path)[1][:6]
+        amostra = os.path.join(pasta_cache('baixados'), hashlib.sha1(m['url'].encode()).hexdigest()[:24] + '-amostra' + (ext or ''))
+        with open(amostra, 'wb') as f:
+            f.write(r['corpo'])
+        m['amostraLocal'] = amostra
+        m['parcial'] = len(r['corpo']) < m['bytes']
+        return m
+
+    with cf.ThreadPoolExecutor(6) as ex:
+        list(ex.map(um, lista[:max_n]))
+    for m in lista[max_n:]:
+        m.setdefault('titulo', m['url'].rsplit('/', 1)[-1][:120] or m['url'])
+        m.setdefault('resumo', [])
+        m.setdefault('alertas', [])
+    lista[:] = [m for m in lista if m.get('erro') != 'não é mídia']
+    com_amostra = [m for m in lista if m.get('amostraLocal')]
+    for m, dados in zip(com_amostra, exiftool([m['amostraLocal'] for m in com_amostra])):
+        t = Tags(dados)
+        ff = ffprobe(m['amostraLocal'])
+        resumo, alertas, gps = resumo_midia(t, m['amostraLocal'], ff, completo=False)
+        manter = {'dimensoes', 'duracao', 'camera', 'captura', 'gps', 'software', 'autor', 'titulo'}
+        m['resumo'] = [x for x in resumo if x.get('chave') in manter or x['rotulo'].startswith(('Vídeo #', 'Áudio #'))]
+        m['resumo'].append(item('Tamanho', tamanho_legivel(m['bytes']), chave='tamanho'))
+        m['alertas'] = [a for a in alertas if 'extensão' not in a['texto'] and 'EXIF' not in a['texto']]
+        m['gps'] = gps
+        m['temCamera'] = bool(t.get('Make', 'Model'))
+        if m['tipoMidia'] == 'video':
+            dur = num((ff or {}).get('format', {}).get('duration'))
+            m['miniatura'] = miniatura_video(m['amostraLocal'], dur)
+    return lista
+
+
 def normalizar_url(alvo):
     if not re.match(r'^[a-z][a-z0-9+.-]*://', alvo, re.I):
         alvo = 'https://' + alvo
@@ -1291,6 +1447,7 @@ def analisar_url(alvo, max_exif=24, baixar_exif=True, fazer_whois=True, originai
             resultado['original'] = a['original']
         resultado['resumo'] = a['resumo']
         resultado['alertas'] = a['alertas'] + alertas
+        resultado['truncado'] = bool(ex_midia.get('truncado'))
         if ex_midia.get('truncado'):
             resultado['alertas'].append(alerta('info', 'O arquivo é grande e só o começo foi baixado.'))
         resultado['secoes'] = a['secoes']
@@ -1351,8 +1508,39 @@ def analisar_url(alvo, max_exif=24, baixar_exif=True, fazer_whois=True, originai
         imagens = imagens[:300]
         item_imagens = item('Imagens encontradas', len(imagens) + embutidas, chave='imagens')
         resumo.append(item_imagens)
-        if leitor.videos:
-            resumo.append(item('Vídeos encontrados', len({v['url'] for v in leitor.videos})))
+        # mídias também vêm de dados estruturados (VideoObject/AudioObject)
+        def nos_jsonld(b):
+            if isinstance(b, list):
+                for x in b:
+                    yield from nos_jsonld(x)
+            elif isinstance(b, dict):
+                yield b
+                for v in b.values():
+                    if isinstance(v, (list, dict)):
+                        yield from nos_jsonld(v)
+        for no in (n for b in leitor.jsonld for n in nos_jsonld(b)):
+            tipo_ld = texto(no.get('@type', ''))
+            if tipo_ld in ('VideoObject', 'AudioObject', 'Clip'):
+                t = 'audio' if tipo_ld == 'AudioObject' else 'video'
+                for chave in ('contentUrl', 'embedUrl'):
+                    if isinstance(no.get(chave), str):
+                        leitor._midia(no[chave], f'JSON-LD {chave}', t, so_embed=chave == 'embedUrl')
+                th = no.get('thumbnailUrl')
+                for u in (th if isinstance(th, list) else [th]):
+                    if isinstance(u, str):
+                        leitor._img(u, 'thumbnail')
+        midias, vistos_m = [], set()
+        for m in leitor.midias:
+            if m['url'] not in vistos_m and m['url'] != final:
+                vistos_m.add(m['url'])
+                midias.append(m)
+        midias = midias[:60]
+        n_videos = sum(1 for m in midias if m['tipoMidia'] == 'video')
+        n_audios = len(midias) - n_videos
+        if n_videos:
+            resumo.append(item('Vídeos encontrados', n_videos, chave='videos'))
+        if n_audios:
+            resumo.append(item('Áudios encontrados', n_audios, chave='audios'))
 
         pagina = [item('Título', titulo or '—'), item('Idioma', leitor.lang or '—'), item('Codificação', charset),
                   item('H1', ' | '.join(' '.join(h.split()) for h in leitor.h1[:5]) or '—')]
@@ -1371,8 +1559,6 @@ def analisar_url(alvo, max_exif=24, baixar_exif=True, fazer_whois=True, originai
                     tipo = texto(no.get('@type', '?'))
                     campos = {k: v for k, v in no.items() if not k.startswith('@') and isinstance(v, (str, int, float))}
                     jsonld.append(item(tipo, '; '.join(f'{k}: {v}' for k, v in list(campos.items())[:8])[:800] or '—'))
-        videos = [item(v['origem'], v['url'], link=v['url']) for v in
-                  {v['url']: v for v in leitor.videos}.values()]
         scripts_ext = sorted({urllib.parse.urlsplit(s).hostname for s in leitor.scripts_src
                               if s and urllib.parse.urlsplit(s).hostname not in (None, p_final.hostname)})
         if scripts_ext:
@@ -1384,12 +1570,18 @@ def analisar_url(alvo, max_exif=24, baixar_exif=True, fazer_whois=True, originai
         if metas.get('robots') and 'noindex' in metas['robots'].lower():
             alertas.append(alerta('info', 'A página pede para não ser indexada (robots noindex).'))
 
-        resultado['imagens'] = inspecionar_imagens(imagens, max_exif, baixar_exif, originais)
-        item_imagens['valor'] = str(len(resultado['imagens']) + embutidas)
+        imagens_ok = inspecionar_imagens(imagens, max_exif, baixar_exif, originais)
+        item_imagens['valor'] = str(len(imagens_ok) + embutidas)
+        midias = inspecionar_midias(midias, 8 if baixar_exif else 0)
+        resultado['imagens'] = midias + imagens_ok
+        sem_ytdlp = [m for m in midias if m.get('streaming') and not tem('yt-dlp')]
+        if sem_ytdlp:
+            alertas.append(alerta('info', f'{len(sem_ytdlp)} vídeo(s) ou áudio(s) por streaming ou de plataformas '
+                                          '(YouTube, Vimeo…) precisam do yt-dlp para metadados e download.'))
         com_gps = [i for i in resultado['imagens'] if i.get('gps')]
         com_cam = [i for i in resultado['imagens'] if i.get('temCamera')]
         if com_gps:
-            alertas.insert(0, alerta('vermelho', f'{len(com_gps)} imagem(ns) da página têm localização GPS.'))
+            alertas.insert(0, alerta('vermelho', f'{len(com_gps)} mídia(s) da página têm localização GPS.'))
         n_orig = [i for i in resultado['imagens'] if i.get('original')]
         if n_orig:
             com_meta = [i for i in n_orig if i['original'].get('temCamera') or i['original'].get('gps')
@@ -1399,11 +1591,11 @@ def analisar_url(alvo, max_exif=24, baixar_exif=True, fazer_whois=True, originai
                                      + (f'; {len(com_meta)} com metadados que a página não mostra.' if com_meta else '.')))
         if com_cam:
             alertas.append(alerta('amarelo', f'{len(com_cam)} imagem(ns) ainda têm os dados da câmera (EXIF não foi limpo).'))
-        analisadas = sum(1 for i in resultado['imagens'] if i.get('arquivoLocal'))
-        if analisadas < len(resultado['imagens']):
-            alertas.append(alerta('info', f'Metadados lidos de {analisadas} de {len(resultado["imagens"])} imagens '
+        analisadas = sum(1 for i in imagens_ok if i.get('arquivoLocal'))
+        if analisadas < len(imagens_ok):
+            alertas.append(alerta('info', f'Metadados lidos de {analisadas} de {len(imagens_ok)} imagens '
                                           '(ajuste o limite nas preferências).'))
-        og = next((i for i in resultado['imagens'] if i['origem'].startswith(('og:', 'twitter:')) and i.get('miniatura')), None)
+        og = next((i for i in imagens_ok if i['origem'].startswith(('og:', 'twitter:')) and i.get('miniatura')), None)
         primeira = og or next((i for i in resultado['imagens'] if i.get('miniatura')), None)
         resultado['miniatura'] = primeira['miniatura'] if primeira else ''
         resultado['resumo'] = resumo
@@ -1413,7 +1605,8 @@ def analisar_url(alvo, max_exif=24, baixar_exif=True, fazer_whois=True, originai
             {'titulo': 'Redes sociais (Open Graph / Twitter)', 'itens': social},
             {'titulo': 'Dados estruturados (JSON-LD)', 'itens': jsonld},
             {'titulo': 'Links relacionados (<link>)', 'itens': rels},
-            {'titulo': 'Vídeos', 'itens': videos},
+            {'titulo': 'Vídeos e áudios', 'itens': [item(f"{m['tipoMidia']} · {m['origem']}", m['url'], link=m['url'])
+                                                    for m in midias]},
             {'titulo': 'Segurança', 'itens': seg},
         ] if s['itens']]
 
@@ -1513,28 +1706,79 @@ def pasta_downloads():
     return os.path.join(pasta, 'Inspetor de Metadados')
 
 
-def baixar_imagens(resultado, pasta, preferir_original=True, urls=None, icones=False):
-    """Salva em `pasta` as imagens de um resultado (página ou imagem única), sem alterar os bytes.
+TIPOS = ('imagem', 'video', 'audio')
 
-    Usa o original do servidor quando foi encontrado. `urls` limita às imagens
-    com esses endereços (ex.: só as filtradas no app). Grava também indice.csv
-    com a origem e os metadados principais de cada arquivo.
+
+def tipo_de(img):
+    t = img.get('tipoMidia')
+    if t:
+        return t
+    mime = str(img.get('mime', ''))
+    return 'video' if mime.startswith('video/') else 'audio' if mime.startswith('audio/') else 'imagem'
+
+
+def baixar_arquivo(url, destino, limite=LIMITE_MIDIA):
+    """Download em blocos direto para o disco (vídeos grandes não passam pela memória)."""
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    req = urllib.request.Request(url, headers={'User-Agent': AGENTE, 'Accept': '*/*'})
+    total = 0
+    with opener.open(req, timeout=60) as resp, open(destino + '.parte', 'wb') as f:
+        mime = resp.headers.get('Content-Type', '').split(';')[0].strip().lower()
+        while True:
+            bloco = resp.read(1 << 20)
+            if not bloco:
+                break
+            total += len(bloco)
+            if total > limite:
+                raise OSError(f'maior que {tamanho_legivel(limite)}')
+            f.write(bloco)
+    os.replace(destino + '.parte', destino)
+    return mime
+
+
+def baixar_com_ytdlp(url, pasta):
+    """Baixa vídeo ou áudio de plataforma/streaming com o yt-dlp. Devolve o caminho do arquivo."""
+    if not tem('yt-dlp'):
+        raise OSError('precisa do yt-dlp (sudo apt install yt-dlp)')
+    cmd = ['yt-dlp', '--no-warnings', '--no-playlist', '--no-progress', '--restrict-filenames',
+           '-o', os.path.join(pasta, '%(title).120B [%(id)s].%(ext)s'), '--print', 'after_move:filepath', '--', url]
+    r = subprocess.run(cmd, capture_output=True, timeout=3600)
+    linhas = [x for x in r.stdout.decode('utf-8', 'replace').splitlines() if x.strip()]
+    if r.returncode != 0 or not linhas or not os.path.exists(linhas[-1]):
+        erro = r.stderr.decode('utf-8', 'replace').strip().splitlines()
+        raise OSError(erro[-1] if erro else 'o yt-dlp não baixou')
+    return linhas[-1]
+
+
+def baixar_imagens(resultado, pasta, preferir_original=True, urls=None, icones=False, tipos=TIPOS):
+    """Salva em `pasta` as mídias de um resultado (página ou arquivo único), sem alterar os bytes.
+
+    Imagens: usa o original do servidor quando foi encontrado. Vídeos e áudios:
+    baixa o arquivo inteiro (ou pelo yt-dlp, se for de plataforma/streaming).
+    `urls` limita aos itens com esses endereços (ex.: só os filtrados no app).
+    Grava também indice.csv com a origem e os metadados principais de cada arquivo.
     """
     import csv
     if resultado.get('imagens'):
-        itens = [i for i in resultado['imagens'] if urls is None or i['url'] in urls]
+        itens = [i for i in resultado['imagens'] if (urls is None or i['url'] in urls) and tipo_de(i) in tipos]
         if not icones and urls is None and any(i.get('origem') != 'ícone' for i in itens):
             itens = [i for i in itens if i.get('origem') != 'ícone']
     elif resultado.get('arquivoLocal') or str(resultado.get('alvo', '')).startswith('http'):
         itens = [{'url': resultado.get('alvo', ''), 'arquivoLocal': resultado.get('arquivoLocal'),
                   'mime': resultado.get('mime', ''), 'original': resultado.get('original'),
+                  'truncado': resultado.get('truncado', False),
                   'resumo': resultado.get('resumo', []), 'gps': resultado.get('gps')}]
     else:
         itens = []
     os.makedirs(pasta, exist_ok=True)
     usados = set(os.listdir(pasta))
+    trava = threading.Lock()
 
     def destino_para(nome):
+        with trava:
+            return _destino(nome)
+
+    def _destino(nome):
         raiz, ext = os.path.splitext(nome)
         n, final = 1, nome
         while final in usados:
@@ -1544,6 +1788,20 @@ def baixar_imagens(resultado, pasta, preferir_original=True, urls=None, icones=F
         return os.path.join(pasta, final)
 
     def preparar(img):
+        if tipo_de(img) in ('video', 'audio') and (img.get('streaming') or not img.get('arquivoLocal')
+                                                   or img.get('truncado')):
+            url = img['url']
+            try:
+                if img.get('streaming'):
+                    caminho = baixar_com_ytdlp(url, pasta)
+                    usados.add(os.path.basename(caminho))
+                    return {'img': img, 'url': url, 'pronto': caminho, 'mime': mimetypes.guess_type(caminho)[0] or '',
+                            'original': False}
+                destino = destino_para(nome_seguro(url, img.get('mime', '')))
+                mime = baixar_arquivo(url, destino)
+                return {'img': img, 'url': url, 'pronto': destino, 'mime': mime, 'original': False}
+            except Exception as e:  # rede ou yt-dlp
+                return {'img': img, 'url': url, 'erro': str(getattr(e, 'reason', e))[:300]}
         o = img.get('original') if preferir_original else None
         fonte = o or img
         url = fonte.get('url', '')
@@ -1564,7 +1822,7 @@ def baixar_imagens(resultado, pasta, preferir_original=True, urls=None, icones=F
             return {'img': img, 'url': url, 'erro': str(getattr(e, 'reason', e))[:200]}
         return {'img': img, 'url': url or local, 'local': local, 'mime': mime, 'original': bool(o)}
 
-    with cf.ThreadPoolExecutor(6) as ex:
+    with cf.ThreadPoolExecutor(4) as ex:
         preparados = [p for p in ex.map(preparar, itens) if p]
     salvos, erros, vistos = [], [], set()
     for p in preparados:
@@ -1574,13 +1832,17 @@ def baixar_imagens(resultado, pasta, preferir_original=True, urls=None, icones=F
         if p.get('erro'):
             erros.append({'url': p.get('url') or p['img'].get('url'), 'erro': p['erro']})
             continue
-        destino = destino_para(nome_seguro(p['url'], p['mime']))
-        shutil.copyfile(p['local'], destino)
+        if p.get('pronto'):
+            destino = p['pronto']
+        else:
+            destino = destino_para(nome_seguro(p['url'], p['mime']))
+            shutil.copyfile(p['local'], destino)
         img = p['img']
         fonte = img.get('original') if p['original'] else img
         valores = {x.get('chave'): x['valor'] for x in (fonte.get('resumo') or [])}
         gps = fonte.get('gps') or {}
-        salvos.append({'arquivo': os.path.basename(destino), 'url': p['url'], 'miniatura': img.get('url', ''),
+        salvos.append({'arquivo': os.path.basename(destino), 'tipo': tipo_de(img), 'url': p['url'],
+                       'miniatura': img.get('url', '') if p['original'] else '',
                        'original': 'sim' if p['original'] else 'não', 'bytes': os.path.getsize(destino),
                        'dimensoes': valores.get('dimensoes', ''), 'camera': valores.get('camera', ''),
                        'captura': valores.get('captura', ''), 'autor': valores.get('autor', ''),
@@ -1595,7 +1857,8 @@ def baixar_imagens(resultado, pasta, preferir_original=True, urls=None, icones=F
                 w.writeheader()
             w.writerows(salvos)
     return {'ok': bool(salvos) or not erros, 'pasta': pasta, 'salvos': salvos, 'erros': erros,
-            'originais': sum(1 for x in salvos if x['original'] == 'sim')}
+            'originais': sum(1 for x in salvos if x['original'] == 'sim'),
+            'porTipo': {t: sum(1 for x in salvos if x['tipo'] == t) for t in TIPOS}}
 
 
 def pasta_para(resultado):
@@ -1633,6 +1896,8 @@ def main(argv=None):
                     help='salva as imagens (originais quando houver) em PASTA; sem PASTA, em Downloads/Inspetor de '
                          'Metadados. O alvo pode ser uma URL ou um JSON salvo com --saida')
     ap.add_argument('--so-miniaturas', action='store_true', help='com --baixar: não troca pelo original')
+    ap.add_argument('--tipos', default='imagem,video,audio',
+                    help='com --baixar: quais mídias (imagem, video, audio; separadas por vírgula)')
     a = ap.parse_args(argv)
     if a.baixar is not None:
         if a.alvo.endswith('.json') and os.path.isfile(a.alvo):
@@ -1644,7 +1909,8 @@ def main(argv=None):
             print(json.dumps(r, ensure_ascii=False))
             return 1
         pasta = os.path.expanduser(a.baixar) if a.baixar else pasta_para(r)
-        res = baixar_imagens(r, pasta, not a.so_miniaturas)
+        tipos = tuple(t.strip() for t in a.tipos.split(',') if t.strip() in TIPOS) or TIPOS
+        res = baixar_imagens(r, pasta, not a.so_miniaturas, tipos=tipos)
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res['ok'] else 1
     if a.limpar:

@@ -39,6 +39,8 @@ CSS = b"""
 .selo-gps { color: @error_color; }
 .selo-exif { color: @warning_color; }
 .selo-original { color: @accent_color; }
+.selo-midia { background: alpha(black, 0.65); color: white; border-radius: 6px; padding: 1px 6px;
+              font-size: 0.8em; font-weight: bold; }
 """
 
 
@@ -212,13 +214,17 @@ class Janela(Adw.ApplicationWindow):
 
         img = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         filtros = Gtk.Box(spacing=8, margin_top=12, margin_start=18, margin_end=18, margin_bottom=6)
-        self.busca_img = Gtk.SearchEntry(placeholder_text='Filtrar imagens', hexpand=True)
+        self.busca_img = Gtk.SearchEntry(placeholder_text='Filtrar mídias', hexpand=True)
+        self.tipo_img = Gtk.DropDown.new_from_strings(['Todas', 'Imagens', 'Vídeos', 'Áudios'])
+        self.tipo_img.set_tooltip_text('Tipo de mídia')
+        self.tipo_img.connect('notify::selected', lambda *_: self.grade.invalidate_filter())
         self.busca_img.connect('search-changed', lambda *_: self.grade.invalidate_filter())
         self.so_exif = Gtk.ToggleButton(label='Só com câmera ou GPS')
         self.so_exif.connect('toggled', lambda *_: self.grade.invalidate_filter())
         filtros.append(self.busca_img)
+        filtros.append(self.tipo_img)
         filtros.append(self.so_exif)
-        baixar_vis = Gtk.Button(icon_name='folder-download-symbolic', tooltip_text='Baixar as imagens mostradas')
+        baixar_vis = Gtk.Button(icon_name='folder-download-symbolic', tooltip_text='Baixar as mídias mostradas')
         baixar_vis.connect('clicked', lambda *_: self.baixar(so_visiveis=True))
         filtros.append(baixar_vis)
         img.append(filtros)
@@ -230,7 +236,7 @@ class Janela(Adw.ApplicationWindow):
         rol = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
         rol.set_child(self.grade)
         img.append(rol)
-        self.pag_imagens = self.vistas.add_titled_with_icon(img, 'imagens', 'Imagens', 'image-x-generic-symbolic')
+        self.pag_imagens = self.vistas.add_titled_with_icon(img, 'imagens', 'Mídias', 'image-x-generic-symbolic')
 
         vista = Adw.ToolbarView()
         vista.add_top_bar(cab)
@@ -390,7 +396,10 @@ class Janela(Adw.ApplicationWindow):
             self.mostrar(self.historico.pop(), voltando=True)
 
     def _abrir_imagem(self, img):
-        if img.get('arquivoLocal') and os.path.exists(img['arquivoLocal']):
+        if metadados.tipo_de(img) != 'imagem' and img['url'].startswith('http'):
+            # vídeo/áudio da página: só uma amostra foi baixada, então analisa o endereço
+            self.analisar(img['url'])
+        elif img.get('arquivoLocal') and os.path.exists(img['arquivoLocal']):
             if img['url'].startswith('http'):
                 self.analisar(img['arquivoLocal'], arquivo_de=img['url'])
             else:
@@ -426,7 +435,11 @@ class Janela(Adw.ApplicationWindow):
         self.pag_detalhes.set_title('Detalhes da página' if r.get('tipo') == 'url' and r.get('imagens') else 'Todos os metadados')
         n = len(r.get('imagens') or [])
         self.pag_imagens.set_visible(n > 0)
-        self.pag_imagens.set_title(f'Imagens ({n})' if r.get('tipo') == 'url' else f'Arquivos ({n})')
+        if r.get('tipo') == 'url':
+            tipos = {metadados.tipo_de(i) for i in r.get('imagens') or []}
+            self.pag_imagens.set_title(f'Imagens ({n})' if tipos <= {'imagem'} else f'Mídias ({n})')
+        else:
+            self.pag_imagens.set_title(f'Arquivos ({n})')
         self.barra_troca.set_visible(True)
         self.vistas.set_visible_child_name('imagens' if r.get('tipo') == 'pasta' else 'resumo')
         self.pilha.set_visible_child_name('resultado')
@@ -467,7 +480,9 @@ class Janela(Adw.ApplicationWindow):
             botoes.append(self._botao('Abrir', 'document-open-symbolic', lambda: self.abrir_uri(r['arquivoLocal'])))
             botoes.append(self._botao('Mostrar na pasta', 'folder-open-symbolic', lambda: self._mostrar_na_pasta(r['arquivoLocal'])))
         if self._pode_baixar(r):
-            rot = 'Baixar imagens' if r.get('imagens') else 'Baixar original' if r.get('original') else 'Baixar'
+            so_img = all(metadados.tipo_de(i) == 'imagem' for i in r.get('imagens') or [])
+            rot = ('Baixar imagens' if so_img else 'Baixar todas as mídias') if r.get('imagens') else \
+                'Baixar original' if r.get('original') else 'Baixar'
             botoes.append(self._botao(rot, 'folder-download-symbolic', self.baixar))
         if r.get('original'):
             o = r['original']
@@ -544,6 +559,9 @@ class Janela(Adw.ApplicationWindow):
         self.grade.remove_all()
         self.busca_img.set_text('')
         self.so_exif.set_active(False)
+        self.tipo_img.set_selected(0)
+        tipos = {metadados.tipo_de(i) for i in r.get('imagens') or []}
+        self.tipo_img.set_visible(len(tipos) > 1)
         pendentes = list(r.get('imagens') or [])
         for img in pendentes:
             self.grade.append(self._cartao(img))
@@ -572,7 +590,9 @@ class Janela(Adw.ApplicationWindow):
         pilha = Gtk.Stack(width_request=180, height_request=135)
         pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True, overflow=Gtk.Overflow.HIDDEN)
         pic.add_css_class('miniatura')
-        icone = 'image-missing-symbolic' if img.get('erro') else 'image-x-generic-symbolic'
+        tipo = metadados.tipo_de(img)
+        icone = 'image-missing-symbolic' if img.get('erro') and tipo == 'imagem' else \
+            {'video': 'video-x-generic-symbolic', 'audio': 'audio-x-generic-symbolic'}.get(tipo, 'image-x-generic-symbolic')
         pilha.add_named(Gtk.Image(icon_name=icone, pixel_size=48, css_classes=['dim-label']), 'icone')
         pilha.add_named(pic, 'img')
         # as clamps seguram o tamanho natural da foto: todos os cartões ficam com 180×135
@@ -590,6 +610,19 @@ class Janela(Adw.ApplicationWindow):
             selos.append(Gtk.Image(icon_name='camera-photo-symbolic', css_classes=['selo-exif'],
                                    tooltip_text='Tem dados da câmera'))
         sobre.add_overlay(selos)
+        if tipo != 'imagem':
+            marca = Gtk.Box(spacing=4, halign=Gtk.Align.START, valign=Gtk.Align.END, margin_start=4, margin_bottom=4,
+                            css_classes=['selo-midia'])
+            marca.append(Gtk.Image(icon_name='media-playback-start-symbolic' if tipo == 'video' else 'audio-x-generic-symbolic'))
+            dur = next((x['valor'] for x in img.get('resumo', []) if x.get('chave') == 'duracao'), '')
+            if not dur and img.get('duracao'):
+                s_ = int(img['duracao'])
+                dur = f'{s_ // 3600}:{s_ % 3600 // 60:02d}:{s_ % 60:02d}' if s_ >= 3600 else f'{s_ // 60}:{s_ % 60:02d}'
+            if dur:
+                marca.append(Gtk.Label(label=dur.split(' (')[0]))
+            if img.get('plataforma'):
+                marca.append(Gtk.Label(label=img['plataforma']))
+            sobre.add_overlay(marca)
         caixa.append(sobre)
         nome = Gtk.Label(label=img.get('titulo') or img['url'], ellipsize=Pango.EllipsizeMode.MIDDLE,
                          max_width_chars=20, width_chars=20, css_classes=['legenda'])
@@ -619,6 +652,9 @@ class Janela(Adw.ApplicationWindow):
         if termo and termo not in filho.chave:
             return False
         if self.so_exif.get_active() and not (filho.dados.get('gps') or filho.dados.get('temCamera')):
+            return False
+        escolha = (None, 'imagem', 'video', 'audio')[self.tipo_img.get_selected()]
+        if escolha and metadados.tipo_de(filho.dados) != escolha:
             return False
         return True
 
@@ -698,7 +734,8 @@ class Janela(Adw.ApplicationWindow):
             return
         downloads = metadados.pasta_downloads()
         os.makedirs(downloads, exist_ok=True)
-        filtrado = so_visiveis or bool(self.busca_img.get_text().strip()) or self.so_exif.get_active()
+        filtrado = so_visiveis or bool(self.busca_img.get_text().strip()) or self.so_exif.get_active() \
+            or self.tipo_img.get_selected() > 0
         urls = self._visiveis() if r.get('imagens') and filtrado else None
 
         def concluir(res):
@@ -706,7 +743,11 @@ class Janela(Adw.ApplicationWindow):
             if n == 1 and not r.get('imagens'):
                 msg = 'Original salvo' if orig else 'Arquivo salvo'
             else:
-                msg = f'{n} arquivo(s) salvos' + (f', {orig} original(is)' if orig else '')
+                pt = res.get('porTipo') or {}
+                tipos = [f'{pt[k]} {nome}' for k, nome in (('imagem', 'imagem(ns)'), ('video', 'vídeo(s)'),
+                                                            ('audio', 'áudio(s)')) if pt.get(k)]
+                msg = (', '.join(tipos) if len(tipos) > 1 else f'{n} arquivo(s)') + ' salvos' + \
+                    (f', {orig} original(is)' if orig else '')
             if res['erros']:
                 msg += f" · {len(res['erros'])} falharam"
             t = Adw.Toast(title=msg, timeout=6, button_label='Abrir pasta')
@@ -726,7 +767,7 @@ class Janela(Adw.ApplicationWindow):
             threading.Thread(target=trabalho, daemon=True).start()
 
         if r.get('imagens'):
-            dlg = Gtk.FileDialog(title='Onde salvar as imagens', initial_folder=Gio.File.new_for_path(downloads))
+            dlg = Gtk.FileDialog(title='Onde salvar as mídias', initial_folder=Gio.File.new_for_path(downloads))
 
             def pasta_escolhida(d, res):
                 try:

@@ -42,6 +42,7 @@ if ((${#faltando[@]})); then
     exit 1
 fi
 command -v ffprobe >/dev/null || echo "Aviso: sem o ffmpeg os vídeos não mostram codecs nem miniatura (sudo apt install ffmpeg)."
+command -v yt-dlp >/dev/null || echo "Aviso: sem o yt-dlp os vídeos embutidos (YouTube, Vimeo…) não são lidos nem baixados (pipx install yt-dlp)."
 
 # ---- app
 mkdir -p "$APP_DIR" "$(dirname "$BIN")" "$(dirname "$DESKTOP")"

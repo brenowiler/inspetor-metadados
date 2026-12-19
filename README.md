@@ -10,7 +10,7 @@ também no Ubuntu 24.04 e mais novos.
 | Imagem (JPEG, PNG, HEIC, WebP, RAW, PSD…) | EXIF, XMP, IPTC, ICC, MakerNotes, câmera, lente, exposição, data de captura, GPS com link para o mapa, software, autor, SHA-256 |
 | Vídeo e áudio (MP4, MOV, MKV, WebM, MP3…) | Tudo do exiftool mais os fluxos do ffprobe (codec, resolução, fps, taxa, idioma), GPS de celulares, miniatura |
 | Pasta | Todos os arquivos de mídia com miniatura e quais têm GPS ou dados de câmera |
-| URL de página | Título, descrição, Open Graph, Twitter Cards, JSON-LD, links, tecnologias do site, redirecionamentos, cabeçalhos HTTP, cabeçalhos de segurança, cookies, certificado TLS, DNS, registro do domínio (RDAP/WHOIS) e **todas as imagens da página**, baixadas para ler o EXIF de cada uma |
+| URL de página | Título, descrição, Open Graph, Twitter Cards, JSON-LD, links, tecnologias do site, redirecionamentos, cabeçalhos HTTP, cabeçalhos de segurança, cookies, certificado TLS, DNS, registro do domínio (RDAP/WHOIS) e **todas as mídias da página** (imagens, vídeos e áudios, inclusive YouTube, Vimeo e outros embutidos), com os metadados de cada uma |
 | URL de imagem ou vídeo | Baixa o arquivo e analisa como acima, mais os dados HTTP |
 
 ## Recuperar os metadados: o original no servidor
@@ -47,24 +47,38 @@ câmera, a data e hora da captura, o nome do fotógrafo e o copyright.
 
 ## Baixar
 
-As imagens são salvas como vieram do servidor, sem recompressão, então os
-metadados vão junto. Quando o original foi encontrado, ele é salvo no lugar
+Baixa todas as mídias da página: imagens, vídeos e áudios. Os arquivos são
+salvos como vieram do servidor, sem recompressão, então os metadados vão
+junto. Quando o original de uma imagem foi encontrado, ele é salvo no lugar
 da miniatura.
 
-- **Página:** botão **Baixar imagens** no resumo, **Menu › Baixar…** ou
-  **Ctrl+D**. Você escolhe a pasta e o app cria nela uma subpasta
-  `<site> <data e hora>` com as imagens (sem os ícones do site e sem
-  repetir a mesma imagem em dois tamanhos). Com um filtro ativo na aba
-  *Imagens*, ou pelo botão de download ao lado dos filtros, só as imagens
-  mostradas são baixadas.
+| Mídia na página | Como é achada | Como é baixada |
+|---|---|---|
+| Imagens | `<img>`, `srcset`, `<picture>`, `og:image`, fundos CSS, links | Direto (o original quando houver) |
+| Vídeos e áudios diretos | `<video>`, `<audio>`, `<source>`, `og:video`, `og:audio`, JSON-LD `VideoObject`/`AudioObject`, links para .mp4, .webm, .mp3, .m4a… | Direto, em blocos (até 4 GB por arquivo) |
+| Embutidos e streaming | `<iframe>` do YouTube, Vimeo, Dailymotion, Twitch, SoundCloud, Spotify, Instagram, Facebook e TikTok; listas HLS (`.m3u8`) e DASH (`.mpd`) | Pelo `yt-dlp`, que junta vídeo e áudio |
+
+Para os vídeos e áudios diretos, o leitor baixa só os primeiros 8 MB para
+ler os metadados (codec, duração, GPS, autor) e fazer a miniatura; o arquivo
+inteiro só é baixado quando você pede. Dos embutidos ele mostra título,
+canal, data, duração e visualizações pelo `yt-dlp`, sem baixar o vídeo.
+Sem o `yt-dlp`, os embutidos aparecem na lista mas não são baixados.
+
+- **Página:** botão **Baixar todas as mídias** (ou **Baixar imagens**,
+  quando só há imagens) no resumo, **Menu › Baixar…** ou **Ctrl+D**. Você
+  escolhe a pasta e o app cria nela uma subpasta `<site> <data e hora>`
+  (sem os ícones do site e sem repetir a mesma imagem em dois tamanhos).
+  Na aba *Mídias* dá para filtrar por tipo (imagens, vídeos ou áudios), por
+  texto ou só as que têm câmera ou GPS: com um filtro ativo, ou pelo botão
+  de download ao lado dos filtros, só o que está na tela é baixado.
 - **Imagem ou vídeo de uma URL:** **Baixar** (ou **Baixar original**) pede
   onde salvar o arquivo.
 - **Painel da barra:** o botão de download salva em
   `~/Downloads/Inspetor de Metadados/<site> <data e hora>/` e avisa com uma
   notificação com o botão **Abrir pasta**.
-- Junto vai o `indice.csv`: arquivo, endereço de origem, miniatura, se é o
-  original, tamanho, dimensões, câmera, data de captura, autor, software e
-  GPS de cada imagem.
+- Junto vai o `indice.csv`: arquivo, tipo (imagem, vídeo ou áudio),
+  endereço de origem, miniatura, se é o original, tamanho, dimensões,
+  câmera, data de captura, autor, software e GPS de cada mídia.
 
 Pela linha de comando:
 
@@ -72,10 +86,12 @@ Pela linha de comando:
 python3 metadados.py https://www.exemplo.com.br/noticia --baixar
 python3 metadados.py https://www.exemplo.com.br/noticia --baixar ~/Imagens/noticia
 python3 metadados.py resultado.json --baixar        # a partir de um JSON salvo com --saida
+python3 metadados.py https://www.exemplo.com.br/noticia --baixar --tipos video,audio
 ```
 
-`--so-miniaturas` baixa as imagens como aparecem na página, sem trocar pelo
-original.
+`--tipos` escolhe o que baixar (`imagem`, `video`, `audio`; o padrão é
+tudo). `--so-miniaturas` baixa as imagens como aparecem na página, sem
+trocar pelo original.
 
 Quando não há original no servidor, ainda vale tentar: a busca reversa de
 imagem (Google Lens, TinEye, Bing) às vezes acha a foto no Flickr ou num
@@ -111,9 +127,10 @@ O resumo destaca o que pode expor alguém ou indicar edição:
   **Ctrl+V** (arquivo copiado no Arquivos ou texto com caminho/URL), ou
   digitar no campo do topo e apertar Enter.
 - **Abas:** *Resumo* (miniatura, alertas, resumo com botão de copiar),
-  *Todos os metadados* (todas as seções, com filtro) e *Imagens* (grade das
-  imagens da página ou da pasta, com filtro e o botão "Só com câmera ou
-  GPS"). Clique numa imagem para ver os metadados dela; a seta volta.
+  *Todos os metadados* (todas as seções, com filtro) e *Mídias* (grade das
+  imagens, vídeos e áudios da página ou da pasta, com duração e plataforma
+  nos vídeos, filtro por texto e por tipo e o botão "Só com câmera ou
+  GPS"). Clique numa mídia para ver os metadados dela; a seta volta.
 - **Menu:** baixar, copiar resumo, exportar JSON, **salvar cópia sem metadados**
   (mantém orientação e perfil de cor), abrir com o app padrão,
   preferências e limpar o cache.
@@ -127,7 +144,7 @@ O resumo destaca o que pode expor alguém ou indicar edição:
 | Ctrl+L | Ir para o campo de endereço |
 | Ctrl+V | Analisar a área de transferência |
 | Ctrl+S | Exportar JSON |
-| Ctrl+D | Baixar (imagens da página ou o arquivo) |
+| Ctrl+D | Baixar (mídias da página ou o arquivo) |
 | Ctrl+Shift+C | Copiar resumo |
 | Alt+← ou Backspace | Voltar |
 
@@ -139,10 +156,10 @@ O resumo destaca o que pode expor alguém ou indicar edição:
   da área de transferência e escolher um arquivo;
 - miniatura, título, alertas e resumo (clique numa linha para copiar o
   valor; a do GPS abre o mapa);
-- as imagens da página ou da pasta, com as que têm GPS ou câmera primeiro;
-  clique numa para analisá-la;
+- as mídias da página ou da pasta (vídeos e áudios com o selo ▶ ou ♪), com
+  as que têm GPS ou câmera primeiro; clique numa para analisá-la;
 - **Ver tudo**, que abre o app com o mesmo resultado, sem baixar de novo;
-- **Baixar** (ícone de download), que salva as imagens em Downloads;
+- **Baixar** (ícone de download), que salva todas as mídias em Downloads;
 - as análises recentes.
 
 | Clique / tecla | Ação |
@@ -165,7 +182,20 @@ Dependências (todas nos repositórios do Debian):
 sudo apt install python3-gi gir1.2-adw-1 libimage-exiftool-perl ffmpeg
 ```
 
-O `ffmpeg` é opcional (codecs e miniatura de vídeos). Depois:
+O `ffmpeg` é opcional (codecs e miniatura de vídeos). Para ler e baixar
+vídeos embutidos (YouTube, Vimeo, Instagram…) e transmissões HLS, instale
+também o `yt-dlp`. O pacote do Debian costuma ficar defasado em relação aos
+sites, então prefira a versão do `pipx`:
+
+```bash
+sudo apt install pipx
+```
+
+```bash
+pipx install yt-dlp
+```
+
+Depois:
 
 ```bash
 git clone https://github.com/brenowiler/inspetor-metadados.git ~/inspetor-metadados
@@ -231,6 +261,9 @@ python3 metadados.py foto.jpg --limpar foto-sem-metadados.jpg
   links para imagens. As primeiras N são baixadas em paralelo (até 25 MB
   cada) e passam por um único `exiftool` em lote. Um link que devolve
   HTML em vez de imagem é descartado.
+- **Vídeos e áudios:** de arquivos diretos, baixa os primeiros 8 MB (pedido
+  `Range`) e passa pelo `exiftool` e pelo `ffprobe`; de embutidos e HLS,
+  pede os dados ao `yt-dlp -J` sem baixar o vídeo.
 - **TLS:** a verificação de certificado nunca é desligada; um certificado
   inválido vira alerta vermelho.
 - **Domínio:** consulta primeiro o RDAP (HTTPS, via rdap.org, que encaminha

@@ -66,6 +66,13 @@ function fotinho(caminho, largura, altura, classe = 'inspetor-foto') {
     return w;
 }
 
+// imagem, video ou audio (igual a tipo_de() do leitor)
+function tipoMidia(i) {
+    if (i.tipoMidia) return i.tipoMidia;
+    const m = String(i.mime ?? '');
+    return m.startsWith('video/') ? 'video' : m.startsWith('audio/') ? 'audio' : 'imagem';
+}
+
 // Converte o que veio da área de transferência (texto, URIs do Arquivos) num alvo.
 function alvoDoTexto(texto) {
     let linhas = (texto ?? '').split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
@@ -343,7 +350,11 @@ class Indicador extends PanelMenu.Button {
                 this._enviar('Não deu para baixar', r?.erros?.[0]?.erro ?? r?.erro ?? 'O leitor não respondeu.', false);
             } else {
                 const n = r.salvos.length;
-                let corpo = r.originais ? `${r.originais} trocada(s) pelo original do servidor.` : '';
+                const pt = r.porTipo ?? {};
+                const partes = [['imagem', 'imagem(ns)'], ['video', 'vídeo(s)'], ['audio', 'áudio(s)']]
+                    .filter(([k]) => pt[k]).map(([k, nome]) => `${pt[k]} ${nome}`);
+                let corpo = partes.length > 1 ? `${partes.join(', ')}.` : '';
+                if (r.originais) corpo += ` ${r.originais} imagem(ns) trocada(s) pelo original do servidor.`;
                 if (r.erros?.length) corpo += ` ${r.erros.length} falharam.`;
                 const fonte = this._fonteNotificacoes();
                 const notif = new MessageTray.Notification({source: fonte,
@@ -547,7 +558,9 @@ class Indicador extends PanelMenu.Button {
             /^(image|video|audio)\//.test(r.mime ?? ''));
         if (baixavel) {
             acoes.add_child(this._botaoAcao('folder-download-symbolic',
-                r.imagens?.length ? 'Baixar as imagens (originais quando houver)' : 'Baixar',
+                !r.imagens?.length ? 'Baixar'
+                    : r.imagens.every(i => tipoMidia(i) === 'imagem') ? 'Baixar as imagens (originais quando houver)'
+                        : 'Baixar todas as mídias (imagens, vídeos e áudios)',
                 () => this._baixar(), !this._baixando));
         }
         acoes.add_child(this._botaoAcao('edit-copy-symbolic', 'Copiar resumo', () => {
@@ -591,10 +604,12 @@ class Indicador extends PanelMenu.Button {
         }
 
         // Imagens da página ou da pasta.
-        const imagens = (r.imagens ?? []).filter(i => i.miniatura);
+        const imagens = (r.imagens ?? []).filter(i => i.miniatura || tipoMidia(i) !== 'imagem');
+        const soImagens = (r.imagens ?? []).every(i => tipoMidia(i) === 'imagem');
         if (imagens.length) {
             const comGps = imagens.filter(i => i.gps).length;
-            const lista = this._cabecalhoSecao(`${r.tipo === 'pasta' ? 'ARQUIVOS' : 'IMAGENS'} · ${r.imagens.length}` +
+            const titulo = r.tipo === 'pasta' ? 'ARQUIVOS' : soImagens ? 'IMAGENS' : 'MÍDIAS';
+            const lista = this._cabecalhoSecao(`${titulo} · ${r.imagens.length}` +
                 (comGps ? ` · ${comGps} COM GPS` : ''));
             // as com GPS ou câmera primeiro
             const peso = i => (i.gps ? 4 : 0) + (i.temCamera ? 2 : 0) + (i.original ? 1 : 0);
@@ -607,7 +622,20 @@ class Indicador extends PanelMenu.Button {
                     grade.add_child(fila);
                 }
                 const sobre = new St.Widget({layout_manager: new Clutter.BinLayout()});
-                sobre.add_child(fotinho(img.miniatura, 102, 76));
+                const tipo = tipoMidia(img);
+                const foto = fotinho(img.miniatura, 102, 76);
+                if (tipo !== 'imagem' && !img.miniatura) {
+                    foto.layout_manager = new Clutter.BinLayout();
+                    foto.add_child(new St.Icon({icon_name: tipo === 'video' ? 'video-x-generic-symbolic' : 'audio-x-generic-symbolic',
+                        style_class: 'inspetor-midia-icone', x_expand: true, y_expand: true,
+                        x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER}));
+                }
+                sobre.add_child(foto);
+                if (tipo !== 'imagem') {
+                    sobre.add_child(new St.Icon({icon_name: tipo === 'video' ? 'media-playback-start-symbolic' : 'audio-x-generic-symbolic',
+                        style_class: 'inspetor-selo inspetor-selo-midia', x_expand: true, y_expand: true,
+                        x_align: Clutter.ActorAlign.START, y_align: Clutter.ActorAlign.END}));
+                }
                 const selos = caixa(false, {x_expand: true, y_expand: true,
                     x_align: Clutter.ActorAlign.END, y_align: Clutter.ActorAlign.START});
                 if (img.original)
@@ -620,7 +648,10 @@ class Indicador extends PanelMenu.Button {
                 const b = new St.Button({style_class: 'inspetor-miniatura', child: sobre, can_focus: true,
                     accessible_name: img.titulo || img.url});
                 b.connect('clicked', () => {
-                    if (img.arquivoLocal && img.url.startsWith('http'))
+                    // de vídeo e áudio só há uma amostra: analisa o endereço
+                    if (tipo !== 'imagem' && img.url.startsWith('http'))
+                        this.analisar(img.url);
+                    else if (img.arquivoLocal && img.url.startsWith('http'))
                         this.analisar(img.arquivoLocal, img.url);
                     else
                         this.analisar(img.arquivoLocal || img.url);
@@ -629,7 +660,7 @@ class Indicador extends PanelMenu.Button {
             });
             lista.add_child(grade);
             if (r.imagens.length > MAX_IMAGENS)
-                lista.add_child(rotulo('Todas as imagens no app (Ver tudo)', 'inspetor-linha-sub'));
+                lista.add_child(rotulo(`Todas as ${soImagens ? 'imagens' : 'mídias'} no app (Ver tudo)`, 'inspetor-linha-sub'));
         }
     }
 
